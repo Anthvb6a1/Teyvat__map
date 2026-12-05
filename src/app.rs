@@ -125,6 +125,35 @@ fn downscale_icon_ci(ci: &ColorImage, max_dim: u32) -> (ColorImage, RgbaImage) {
     (out_ci, resized)
 }
 
+fn load_downscaled_icon_from_path(
+    path: &std::path::Path,
+    max_dim: u32,
+) -> Option<(ColorImage, RgbaImage)> {
+    let bytes = std::fs::read(path).ok()?;
+    let src = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = (src.width(), src.height());
+    let resized = if w > max_dim || h > max_dim {
+        let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
+        let nw = (w as f32 * scale).round().max(1.0) as u32;
+        let nh = (h as f32 * scale).round().max(1.0) as u32;
+        image::imageops::resize(&src, nw, nh, FilterType::Triangle)
+    } else {
+        src
+    };
+    let out_ci = ColorImage::from_rgba_unmultiplied(
+        [resized.width() as usize, resized.height() as usize],
+        resized.as_raw(),
+    );
+    Some((out_ci, resized))
+}
+
+fn is_pointer_on_foreground(ctx: &egui::Context) -> bool {
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+    pointer_pos
+        .and_then(|pos| ctx.layer_id_at(pos))
+        .is_some_and(|layer| layer.order != egui::Order::Background)
+}
+
 fn make_fallback_dot(label_id: i64, size: u32) -> RgbaImage {
     let size = size.max(6);
     let mut img = RgbaImage::new(size, size);
@@ -280,6 +309,8 @@ pub struct TeyvatMapApp {
     live_rx: Receiver<TrackerEvent>,
     startup_tx: Sender<StartupEvent>,
     startup_rx: Receiver<StartupEvent>,
+    icon_preload_tx: Sender<(i64, ColorImage, RgbaImage)>,
+    icon_preload_rx: Receiver<(i64, ColorImage, RgbaImage)>,
     single_locate_busy: bool,
     camera_heading_display: Option<f32>,
 
@@ -340,6 +371,8 @@ impl TeyvatMapApp {
 
         let (startup_tx, startup_rx) = crossbeam_channel::unbounded::<StartupEvent>();
         let (live_tx, live_rx) = crossbeam_channel::unbounded::<TrackerEvent>();
+        let (icon_preload_tx, icon_preload_rx) =
+            crossbeam_channel::unbounded::<(i64, ColorImage, RgbaImage)>();
         let assets = AssetWorkerPool::start(cc.egui_ctx.clone(), 6);
 
         // Spawn startup background tasks
@@ -436,6 +469,8 @@ impl TeyvatMapApp {
             live_rx,
             startup_tx,
             startup_rx,
+            icon_preload_tx,
+            icon_preload_rx,
             single_locate_busy: false,
             camera_heading_display: None,
             suppress_auto_bubble: false,
@@ -536,13 +571,10 @@ impl TeyvatMapApp {
             }
         }
 
-        let (visible, minimized, outer) = ctx.input(|i| {
+        let visible = !self.shared.lock().map(|g| g.bubble_active).unwrap_or(false);
+        let (minimized, outer) = ctx.input(|i| {
             let vp = i.viewport();
-            (
-                !self.shared.lock().map(|g| g.bubble_active).unwrap_or(false),
-                vp.minimized == Some(true),
-                vp.outer_rect,
-            )
+            (vp.minimized == Some(true), vp.outer_rect)
         });
         if visible && !minimized {
             if let Some(r) = outer {
@@ -618,22 +650,38 @@ impl TeyvatMapApp {
                     self.marker_index = Some(MarkerIndex::new(&self.markers, 500.0));
                     self.rebuild_filter_groups();
 
-                    // Preload local icons (downscaled to max 64px to avoid ~500MB RAM bloat)
-                    for (&lid, info) in &self.label_map {
-                        if let Some(p) = &info.local_file {
-                            if let Some(ci) = load_color_image_from_path(p) {
-                                let (small_ci, small_rgba) = downscale_icon_ci(&ci, 64);
-                                self.sidebar_icon_textures.insert(
-                                    lid,
-                                    ctx.load_texture(
-                                        format!("sb_{lid}"),
-                                        small_ci,
-                                        TextureOptions::LINEAR,
-                                    ),
-                                );
-                                self.icon_rgba_cache.insert(lid, small_rgba);
+                    // Offload local icon decoding & downscaling (max 64px) to a background thread
+                    let mut to_preload: Vec<(i64, PathBuf)> = self
+                        .label_map
+                        .iter()
+                        .filter_map(|(&lid, info)| {
+                            if self.icon_rgba_cache.contains_key(&lid) {
+                                return None;
                             }
-                        }
+                            info.local_file.as_ref().map(|p| (lid, p.clone()))
+                        })
+                        .collect();
+                    to_preload.sort_by_key(|(lid, _)| (!self.visible_label_ids.contains(lid), *lid));
+                    if !to_preload.is_empty() {
+                        let tx = self.icon_preload_tx.clone();
+                        let ctx_c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let mut sent = 0usize;
+                            for (lid, path) in to_preload {
+                                if let Some((small_ci, small_rgba)) =
+                                    load_downscaled_icon_from_path(&path, 64)
+                                {
+                                    if tx.send((lid, small_ci, small_rgba)).is_err() {
+                                        break;
+                                    }
+                                    sent += 1;
+                                    if sent % 16 == 0 {
+                                        ctx_c.request_repaint();
+                                    }
+                                }
+                            }
+                            ctx_c.request_repaint();
+                        });
                     }
 
                     if let Ok(mut st) = self.shared.lock() {
@@ -800,6 +848,34 @@ impl TeyvatMapApp {
                         self.assets.failed_icons.insert(label_id);
                     }
                 }
+            }
+        }
+
+        // Incrementally upload preloaded local icons so startup stays responsive
+        const MAX_PRELOAD_ICONS_PER_FRAME: usize = 24;
+        let mut preloaded_this_frame = 0usize;
+        let mut preloaded_label_ids = Vec::new();
+        while preloaded_this_frame < MAX_PRELOAD_ICONS_PER_FRAME {
+            let Ok((lid, small_ci, small_rgba)) = self.icon_preload_rx.try_recv() else {
+                break;
+            };
+            self.sidebar_icon_textures.insert(
+                lid,
+                ctx.load_texture(format!("sb_{lid}"), small_ci, TextureOptions::LINEAR),
+            );
+            self.icon_rgba_cache.insert(lid, small_rgba);
+            preloaded_label_ids.push(lid);
+            preloaded_this_frame += 1;
+        }
+        if !preloaded_label_ids.is_empty() {
+            let invalidated: HashSet<i64> = preloaded_label_ids.into_iter().collect();
+            if let Ok(mut st) = self.shared.lock() {
+                st.marker_textures
+                    .retain(|&(lid, _, _), _| !invalidated.contains(&lid));
+            }
+            tiles_updated = true;
+            if preloaded_this_frame == MAX_PRELOAD_ICONS_PER_FRAME {
+                ctx.request_repaint();
             }
         }
 
@@ -1154,9 +1230,10 @@ impl TeyvatMapApp {
             return;
         }
         self.save_current_settings(ctx);
+        let monitor_size = ctx.input(|i| i.viewport().monitor_size);
         if let Ok(mut st) = self.shared.lock() {
             if st.bubble_pos.is_none() {
-                if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                if let Some(mon) = monitor_size {
                     st.bubble_pos = Some([(mon.x - st.bubble_diameter - 24.0).max(20.0), 24.0]);
                 }
             }
@@ -1420,13 +1497,7 @@ impl TeyvatMapApp {
                 let rect = ui.max_rect();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
 
-                let pointer_on_foreground = ctx.input(|i| {
-                    i.pointer
-                        .hover_pos()
-                        .or_else(|| i.pointer.interact_pos())
-                        .and_then(|pos| ctx.layer_id_at(pos))
-                        .is_some_and(|layer| layer.order != egui::Order::Background)
-                });
+                let pointer_on_foreground = is_pointer_on_foreground(ctx);
                 let block_canvas_pointer = self.overlay_pointer_hit || pointer_on_foreground;
 
                 // Update min_zoom_ui & initial fit_to_window
@@ -2492,5 +2563,38 @@ mod tests {
             radius,
             marker_size.x * UNDERGROUND_MARKER_ICON_SCALE * 0.5
         );
+    }
+
+    #[test]
+    fn pointer_on_foreground_does_not_deadlock_and_detects_overlay() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let render_scene = |pos: Pos2| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let max_rect = ui.max_rect();
+                    ui.allocate_rect(max_rect, Sense::click_and_drag());
+                });
+                egui::Area::new(egui::Id::unique("test_fg"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(Vec2::new(80.0, 80.0), Sense::click());
+                    });
+            });
+        };
+
+        // Run two frames so egui's layer memory records both Background and Foreground rects.
+        render_scene(Pos2::new(30.0, 30.0));
+        render_scene(Pos2::new(30.0, 30.0));
+        assert!(is_pointer_on_foreground(&ctx));
+
+        render_scene(Pos2::new(300.0, 300.0));
+        assert!(!is_pointer_on_foreground(&ctx));
     }
 }

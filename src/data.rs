@@ -1,0 +1,612 @@
+use crate::config::{
+    anchors_cache_path, tile_cache_dir, underground_marker_path, API_ANCHORS, API_INFO,
+    CACHE_TTL_SECS, FALLBACK_MAX_Z, FALLBACK_MIN_Z, FALLBACK_TOTAL, FALLBACK_VERSION, MAP_ID,
+    REFERER, TILE_BASE_FMT_PREFIX, TILE_FORMAT, UNDERGROUND_MARKER_URL, USER_AGENT,
+};
+use crossbeam_channel::{Receiver, Sender};
+use eframe::egui::{self, ColorImage};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+#[derive(Debug, Clone)]
+pub struct MapMeta {
+    pub total_size: [f64; 2],
+    pub origin: [f64; 2],
+    pub version: String,
+    pub min_zoom: i32,
+    pub max_zoom: i32,
+}
+
+impl Default for MapMeta {
+    fn default() -> Self {
+        Self {
+            total_size: FALLBACK_TOTAL,
+            origin: [0.0, 0.0],
+            version: FALLBACK_VERSION.to_string(),
+            min_zoom: FALLBACK_MIN_Z,
+            max_zoom: FALLBACK_MAX_Z,
+        }
+    }
+}
+
+impl MapMeta {
+    pub fn tile_base(&self) -> String {
+        format!("{}{}/{}/", TILE_BASE_FMT_PREFIX, MAP_ID, self.version)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Marker {
+    pub id: i64,
+    pub label_id: i64,
+    pub x: f64,
+    pub y: f64,
+    pub area_id: i64,
+    pub underground: bool,
+    pub floor_id: Option<String>,
+}
+
+pub struct MarkerIndex {
+    cell: f64,
+    grid: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl MarkerIndex {
+    pub fn new(markers: &[Marker], cell: f64) -> Self {
+        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (idx, m) in markers.iter().enumerate() {
+            let cx = (m.x / cell).floor() as i32;
+            let cy = (m.y / cell).floor() as i32;
+            grid.entry((cx, cy)).or_default().push(idx);
+        }
+        Self { cell, grid }
+    }
+
+    pub fn query(&self, x0: f64, y0: f64, x1: f64, y1: f64, out: &mut Vec<usize>) {
+        out.clear();
+        let cx0 = (x0 / self.cell).floor() as i32;
+        let cy0 = (y0 / self.cell).floor() as i32;
+        let cx1 = (x1 / self.cell).floor() as i32;
+        let cy1 = (y1 / self.cell).floor() as i32;
+        for cx in cx0..=cx1 {
+            for cy in cy0..=cy1 {
+                if let Some(indices) = self.grid.get(&(cx, cy)) {
+                    out.extend_from_slice(indices);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LabelInfo {
+    pub id: i64,
+    pub name: String,
+    pub icon_url: String,
+    pub local_file: Option<PathBuf>,
+    pub parent_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Anchor {
+    #[serde(default, deserialize_with = "de_id_str")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub l_x: f64,
+    #[serde(default)]
+    pub l_y: f64,
+    #[serde(default)]
+    pub r_x: f64,
+    #[serde(default)]
+    pub r_y: f64,
+    #[serde(default, deserialize_with = "de_id_str")]
+    pub parent_id: String,
+    #[serde(default)]
+    pub children: Vec<Anchor>,
+}
+
+fn de_id_str<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(deserializer)?;
+    Ok(match v {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+fn build_http_client() -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::REFERER,
+        reqwest::header::HeaderValue::from_static(REFERER),
+    );
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(USER_AGENT),
+    );
+    Client::builder()
+        .default_headers(headers)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+pub fn fetch_map_meta() -> MapMeta {
+    let client = build_http_client();
+    let resp = client
+        .get(API_INFO)
+        .query(&[
+            ("map_id", MAP_ID.to_string()),
+            ("app_sn", "ys_obc".to_string()),
+            ("lang", "vi-vn".to_string()),
+        ])
+        .send();
+
+    let Ok(r) = resp else {
+        return MapMeta::default();
+    };
+    let Ok(json) = r.json::<Value>() else {
+        return MapMeta::default();
+    };
+    let Some(detail) = json
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(|i| i.get("detail_v2"))
+    else {
+        return MapMeta::default();
+    };
+
+    let total_size = detail
+        .get("total_size")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 2)
+        .map(|a| {
+            [
+                a[0].as_f64().unwrap_or(FALLBACK_TOTAL[0]),
+                a[1].as_f64().unwrap_or(FALLBACK_TOTAL[1]),
+            ]
+        })
+        .unwrap_or(FALLBACK_TOTAL);
+
+    let origin = detail
+        .get("origin")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 2)
+        .map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)])
+        .unwrap_or([0.0, 0.0]);
+
+    let version = detail
+        .get("map_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or(FALLBACK_VERSION)
+        .to_string();
+    let min_zoom = detail
+        .get("min_zoom")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(FALLBACK_MIN_Z as i64) as i32;
+    let max_zoom = detail
+        .get("max_zoom")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(FALLBACK_MAX_Z as i64) as i32;
+
+    MapMeta {
+        total_size,
+        origin,
+        version,
+        min_zoom,
+        max_zoom,
+    }
+}
+
+pub fn fetch_anchors(force: bool) -> Vec<Anchor> {
+    let cache_path = anchors_cache_path();
+    if !force && cache_path.is_file() {
+        if let Ok(meta) = std::fs::metadata(&cache_path) {
+            if let Ok(modified) = meta.modified() {
+                let age = SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or(Duration::from_secs(CACHE_TTL_SECS + 1));
+                if age.as_secs() < CACHE_TTL_SECS {
+                    if let Ok(f) = File::open(&cache_path) {
+                        let mut dec = GzDecoder::new(f);
+                        let mut s = String::new();
+                        if dec.read_to_string(&mut s).is_ok() {
+                            if let Ok(anchors) = serde_json::from_str::<Vec<Anchor>>(&s) {
+                                return anchors;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let client = build_http_client();
+    let resp = client
+        .get(API_ANCHORS)
+        .query(&[
+            ("map_id", MAP_ID.to_string()),
+            ("app_sn", "ys_obc".to_string()),
+            ("lang", "vi-vn".to_string()),
+        ])
+        .send();
+
+    if let Ok(r) = resp {
+        if let Ok(v) = r.json::<Value>() {
+            if v.get("retcode").and_then(|c| c.as_i64()) == Some(0) {
+                if let Some(list) = v.get("data").and_then(|d| d.get("list")) {
+                    if let Ok(anchors) = serde_json::from_value::<Vec<Anchor>>(list.clone()) {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(f) = File::create(&cache_path) {
+                            let mut enc = GzEncoder::new(f, Compression::default());
+                            if let Ok(json) = serde_json::to_string(&anchors) {
+                                let _ = enc.write_all(json.as_bytes());
+                            }
+                        }
+                        return anchors;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to stale cache if offline
+    if cache_path.is_file() {
+        if let Ok(f) = File::open(&cache_path) {
+            let mut dec = GzDecoder::new(f);
+            let mut s = String::new();
+            if dec.read_to_string(&mut s).is_ok() {
+                if let Ok(anchors) = serde_json::from_str::<Vec<Anchor>>(&s) {
+                    return anchors;
+                }
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, LabelInfo>), String> {
+    let spot_path = base_dir.join("spot_kinds.json");
+    let raw_bytes =
+        std::fs::read(&spot_path).map_err(|e| format!("Không đọc được {}: {e}", spot_path.display()))?;
+    let trimmed = if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &raw_bytes[3..]
+    } else {
+        &raw_bytes[..]
+    };
+    let val: Value =
+        serde_json::from_slice(trimmed).map_err(|e| format!("Lỗi parse spot_kinds.json: {e}"))?;
+    let root = val.get("data").unwrap_or(&val);
+
+    let icons_folder = base_dir.join("icons_data").join("icons");
+    let mut local_files: HashMap<String, PathBuf> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(&icons_folder) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    let ext_low = ext.to_ascii_lowercase();
+                    if matches!(ext_low.as_str(), "png" | "webp" | "jpg" | "jpeg") {
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            local_files.insert(name.to_string(), p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut label_map: HashMap<i64, LabelInfo> = HashMap::new();
+    if let Some(labels) = root.get("label_list").and_then(|v| v.as_array()) {
+        for item in labels {
+            let Some(lid) = item.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_url = item
+                .get("icon")
+                .or_else(|| item.get("icon_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if raw_url.is_empty() {
+                continue;
+            }
+            let clean_url = raw_url.split('?').next().unwrap_or(raw_url).to_string();
+            let filename = clean_url.rsplit('/').next().unwrap_or("");
+            let local_file = local_files.get(filename).cloned();
+            let parent_id = item.get("parent_id").and_then(|v| v.as_i64());
+            label_map.insert(
+                lid,
+                LabelInfo {
+                    id: lid,
+                    name,
+                    icon_url: clean_url,
+                    local_file,
+                    parent_id,
+                },
+            );
+        }
+    }
+
+    let mut markers = Vec::new();
+    if let Some(points) = root.get("point_list").and_then(|v| v.as_array()) {
+        markers.reserve(points.len());
+        for pt in points {
+            let display_state = pt.get("display_state").and_then(|v| v.as_i64()).unwrap_or(1);
+            if display_state != 1 {
+                continue;
+            }
+            let Some(x) = pt.get("x_pos").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let Some(y) = pt.get("y_pos").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let Some(label_id) = pt.get("label_id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let id = pt.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let area_id = pt.get("area_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let point_group = pt.get("point_group").filter(|v| !v.is_null());
+            let floor_id = point_group
+                .and_then(|pg| pg.get("floor_id"))
+                .and_then(|f| {
+                    if let Some(s) = f.as_str() {
+                        Some(s.to_string())
+                    } else {
+                        f.as_i64().map(|n| n.to_string())
+                    }
+                });
+
+            let ext_attrs = pt.get("ext_attrs_map").and_then(|v| v.as_object());
+            let ug_val = pt
+                .get("Underground")
+                .or_else(|| pt.get("underground"))
+                .or_else(|| {
+                    ext_attrs.and_then(|m| m.get("Underground").or_else(|| m.get("underground")))
+                });
+            let ug_flag = match ug_val {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            let underground = ug_flag || point_group.is_some();
+
+            markers.push(Marker {
+                id,
+                label_id,
+                x,
+                y,
+                area_id,
+                underground,
+                floor_id,
+            });
+        }
+    }
+
+    Ok((markers, label_map))
+}
+
+pub fn decode_rgba_bytes(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+pub fn load_color_image_from_path(path: &Path) -> Option<ColorImage> {
+    let bytes = std::fs::read(path).ok()?;
+    decode_rgba_bytes(&bytes)
+}
+
+pub fn load_or_fetch_underground_marker() -> Option<ColorImage> {
+    let p = underground_marker_path();
+    if p.is_file() {
+        if let Some(img) = load_color_image_from_path(&p) {
+            return Some(img);
+        }
+    }
+    let client = build_http_client();
+    if let Ok(r) = client.get(UNDERGROUND_MARKER_URL).send() {
+        if r.status().is_success() {
+            if let Ok(bytes) = r.bytes() {
+                if bytes.len() > 50 {
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&p, &bytes);
+                    return decode_rgba_bytes(&bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn tile_cache_path(tx: i32, ty: i32, tz: i32) -> PathBuf {
+    tile_cache_dir()
+        .join(tz.to_string())
+        .join(format!("{tx}_{ty}.{TILE_FORMAT}"))
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn write_atomic(path: &Path, data: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{n}.tmp"));
+    if std::fs::write(&tmp, data).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AssetJob {
+    Tile {
+        tx: i32,
+        ty: i32,
+        tz: i32,
+        url: String,
+    },
+    Icon {
+        label_id: i64,
+        url: String,
+        save_path: PathBuf,
+    },
+}
+
+pub enum AssetResult {
+    Tile {
+        tx: i32,
+        ty: i32,
+        tz: i32,
+        image: Option<ColorImage>,
+    },
+    Icon {
+        label_id: i64,
+        save_path: PathBuf,
+        image: Option<ColorImage>,
+    },
+}
+
+pub struct AssetWorkerPool {
+    job_tx: Sender<AssetJob>,
+    pub res_rx: Receiver<AssetResult>,
+    pub pending_tiles: HashSet<(i32, i32, i32)>,
+    pub failed_tiles: HashSet<(i32, i32, i32)>,
+    pub pending_icons: HashSet<i64>,
+    pub failed_icons: HashSet<i64>,
+}
+
+impl AssetWorkerPool {
+    pub fn start(ctx: egui::Context, workers: usize) -> Self {
+        let (job_tx, job_rx) = crossbeam_channel::unbounded::<AssetJob>();
+        let (res_tx, res_rx) = crossbeam_channel::unbounded::<AssetResult>();
+
+        for _ in 0..workers.max(2) {
+            let rx = job_rx.clone();
+            let tx_out = res_tx.clone();
+            let ctx_clone = ctx.clone();
+            std::thread::spawn(move || {
+                let client = build_http_client();
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        AssetJob::Tile { tx, ty, tz, url } => {
+                            let cache_p = tile_cache_path(tx, ty, tz);
+                            let mut image = if cache_p.is_file() {
+                                load_color_image_from_path(&cache_p)
+                            } else {
+                                None
+                            };
+                            if image.is_none() {
+                                if let Ok(r) = client.get(&url).send() {
+                                    if r.status().is_success() {
+                                        if let Ok(bytes) = r.bytes() {
+                                            if bytes.len() > 100 {
+                                                if let Some(decoded) = decode_rgba_bytes(&bytes) {
+                                                    write_atomic(&cache_p, &bytes);
+                                                    image = Some(decoded);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx_out.send(AssetResult::Tile { tx, ty, tz, image });
+                            ctx_clone.request_repaint();
+                        }
+                        AssetJob::Icon {
+                            label_id,
+                            url,
+                            save_path,
+                        } => {
+                            let mut image = if save_path.is_file() {
+                                load_color_image_from_path(&save_path)
+                            } else {
+                                None
+                            };
+                            if image.is_none() && !url.is_empty() {
+                                if let Ok(r) = client.get(&url).send() {
+                                    if r.status().is_success() {
+                                        if let Ok(bytes) = r.bytes() {
+                                            if bytes.len() > 50 {
+                                                if let Some(decoded) = decode_rgba_bytes(&bytes) {
+                                                    write_atomic(&save_path, &bytes);
+                                                    image = Some(decoded);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx_out.send(AssetResult::Icon {
+                                label_id,
+                                save_path,
+                                image,
+                            });
+                            ctx_clone.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+
+        Self {
+            job_tx,
+            res_rx,
+            pending_tiles: HashSet::new(),
+            failed_tiles: HashSet::new(),
+            pending_icons: HashSet::new(),
+            failed_icons: HashSet::new(),
+        }
+    }
+
+    pub fn request_tile(&mut self, tx: i32, ty: i32, tz: i32, tile_base: &str) {
+        let key = (tx, ty, tz);
+        if self.pending_tiles.contains(&key) || self.failed_tiles.contains(&key) {
+            return;
+        }
+        let z_str = format!("{}{}", if tz < 0 { "N" } else { "P" }, tz.abs());
+        let url = format!("{tile_base}{tx}_{ty}_{z_str}.{TILE_FORMAT}");
+        self.pending_tiles.insert(key);
+        let _ = self.job_tx.send(AssetJob::Tile { tx, ty, tz, url });
+    }
+
+    pub fn request_icon(&mut self, label_id: i64, url: String, save_path: PathBuf) {
+        if self.pending_icons.contains(&label_id) || self.failed_icons.contains(&label_id) {
+            return;
+        }
+        self.pending_icons.insert(label_id);
+        let _ = self.job_tx.send(AssetJob::Icon {
+            label_id,
+            url,
+            save_path,
+        });
+    }
+}

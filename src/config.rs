@@ -1,0 +1,258 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const MAP_ID: i32 = 2;
+pub const TILE_SIZE: i32 = 256;
+pub const TILE_FORMAT: &str = "webp";
+pub const LOCATOR_Z0_TILE_OFFSET_PX: f64 = 16.0 * 256.0; // 4096.0 px
+
+pub const API_BASE: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc";
+pub const API_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/info";
+pub const API_ANCHORS: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/map_anchor/list";
+pub const TILE_BASE_FMT_PREFIX: &str = "https://act-webstatic.hoyoverse.com/map_manage/map/";
+pub const UNDERGROUND_MARKER_URL: &str =
+    "https://webstatic.hoyoverse.com/upload/static-resource/2022/12/29/65eebf6b7a8b5f4a86302f4c0ac9deca_5775722703419134293.png";
+
+pub const REFERER: &str = "https://act.hoyolab.com/";
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36";
+
+pub const FALLBACK_VERSION: &str = "bd70cde160dbd523926208d9fa8961a1";
+pub const FALLBACK_TOTAL: [f64; 2] = [16384.0, 16384.0];
+pub const FALLBACK_MIN_Z: i32 = -6;
+pub const FALLBACK_MAX_Z: i32 = 0;
+
+pub const CACHE_TTL_SECS: u64 = 24 * 3600;
+pub const MARKER_SCALE: f32 = 0.85;
+pub const MARKER_PIN_TIP_Y: f32 = 0.97;
+pub const MARKER_PIN_ICON_CENTER_Y: f32 = 0.38;
+pub const MARKER_PIN_ICON_SCALE: f32 = 0.52;
+pub const UNDERGROUND_MARKER_ICON_CENTER_Y: f32 = 0.45;
+pub const UNDERGROUND_MARKER_ICON_SCALE: f32 = 0.50;
+
+pub const DEFAULT_SCAN_HZ: f32 = 4.0;
+pub const MIN_SCAN_HZ: f32 = 0.5;
+pub const MAX_SCAN_HZ: f32 = 15.0;
+pub const DEFAULT_BUBBLE_SIZE: f32 = 220.0;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_scan_hz() -> f32 {
+    DEFAULT_SCAN_HZ
+}
+
+fn default_bubble_size() -> f32 {
+    DEFAULT_BUBBLE_SIZE
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSettings {
+    #[serde(default = "default_true")]
+    pub show_markers: bool,
+    #[serde(default)]
+    pub show_underground: bool,
+    #[serde(default = "default_true")]
+    pub show_anchors: bool,
+    #[serde(default = "default_true")]
+    pub follow_player: bool,
+    #[serde(default = "default_true")]
+    pub auto_bubble: bool,
+    #[serde(default = "default_bubble_size")]
+    pub bubble_size: f32,
+    #[serde(default)]
+    pub bubble_pos: Option<[f32; 2]>,
+    #[serde(default = "default_scan_hz")]
+    pub scan_hz: f32,
+    #[serde(default)]
+    pub zoom: Option<f64>,
+    #[serde(default)]
+    pub center: Option<[f64; 2]>,
+    #[serde(default)]
+    pub window: Option<[f32; 4]>,
+    #[serde(default)]
+    pub visible_label_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub filter_search: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            show_markers: true,
+            show_underground: false,
+            show_anchors: true,
+            follow_player: true,
+            auto_bubble: true,
+            bubble_size: DEFAULT_BUBBLE_SIZE,
+            bubble_pos: None,
+            scan_hz: DEFAULT_SCAN_HZ,
+            zoom: None,
+            center: None,
+            window: None,
+            visible_label_ids: None,
+            filter_search: String::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+impl UserSettings {
+    pub fn normalized(mut self) -> Self {
+        if !self.scan_hz.is_finite() {
+            self.scan_hz = DEFAULT_SCAN_HZ;
+        }
+        self.scan_hz = self.scan_hz.clamp(MIN_SCAN_HZ, MAX_SCAN_HZ);
+        if !self.bubble_size.is_finite() {
+            self.bubble_size = DEFAULT_BUBBLE_SIZE;
+        }
+        self.bubble_size = self.bubble_size.clamp(140.0, 360.0);
+        self
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn cache_root() -> PathBuf {
+    home_dir().join(".cache").join("teyvat_map")
+}
+
+pub fn tile_cache_dir() -> PathBuf {
+    cache_root().join(MAP_ID.to_string())
+}
+
+pub fn anchors_cache_path() -> PathBuf {
+    cache_root().join("anchors_cache.json.gz")
+}
+
+pub fn underground_marker_path() -> PathBuf {
+    cache_root().join("underground_marker.png")
+}
+
+pub fn user_settings_path() -> PathBuf {
+    cache_root().join("user_settings.json")
+}
+
+pub fn default_cache_index_dir() -> PathBuf {
+    cache_root().join("locator_index")
+}
+
+pub fn base_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                if dir.join("spot_kinds.json").is_file() || dir.join("icons_data").is_dir() {
+                    return dir;
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("spot_kinds.json").is_file() || cwd.join("icons_data").is_dir() {
+            return cwd;
+        }
+    }
+    let fallback = PathBuf::from(r"D:\Teyvat__map");
+    if fallback.exists() {
+        return fallback;
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn has_valid_index(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_meta = dir.join("index_meta.npz").is_file();
+    let has_map = dir.join("map_z1_gray.npy").is_file();
+    let has_flann = dir.join("flann_rs.index").is_file() || dir.join("flann.index").is_file();
+    has_meta && has_map && has_flann
+}
+
+pub fn resolve_index_dir(explicit: Option<&Path>, app_base: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = explicit {
+        candidates.push(dir.to_path_buf());
+    }
+    if let Some(env_dir) = std::env::var_os("TEYVAT_LOCATOR_INDEX_DIR") {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    if let Some(base) = app_base {
+        candidates.push(base.join("locator_index"));
+    }
+    candidates.push(default_cache_index_dir());
+
+    candidates.into_iter().find(|p| has_valid_index(p))
+}
+
+pub fn load_user_settings_from(path: &Path) -> UserSettings {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<UserSettings>(&raw)
+            .map(UserSettings::normalized)
+            .unwrap_or_default(),
+        Err(_) => UserSettings::default(),
+    }
+}
+
+pub fn save_user_settings_to(path: &Path, settings: &UserSettings) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let normalized = settings.clone().normalized();
+    if let Ok(json) = serde_json::to_string_pretty(&normalized) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::write(path, json.as_bytes());
+        }
+    }
+}
+
+pub fn load_user_settings() -> UserSettings {
+    load_user_settings_from(&user_settings_path())
+}
+
+pub fn save_user_settings(settings: &UserSettings) {
+    save_user_settings_to(&user_settings_path(), settings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_preserves_scan_hz_and_extra() {
+        let tmp = std::env::temp_dir().join("teyvat_cfg_unit_test.json");
+        let raw = r#"{"scan_hz": 12.5, "auto_bubble": false, "bubble_size": 280, "custom_key": "keep_me"}"#;
+        std::fs::write(&tmp, raw).unwrap();
+        let loaded = load_user_settings_from(&tmp);
+        assert!((loaded.scan_hz - 12.5).abs() < 1e-4);
+        assert!(!loaded.auto_bubble);
+        assert!((loaded.bubble_size - 280.0).abs() < 1e-4);
+        assert_eq!(loaded.extra.get("custom_key").and_then(|v| v.as_str()), Some("keep_me"));
+
+        save_user_settings_to(&tmp, &loaded);
+        let reloaded = load_user_settings_from(&tmp);
+        assert_eq!(reloaded.extra.get("custom_key").and_then(|v| v.as_str()), Some("keep_me"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn settings_clamps_scan_hz() {
+        let mut s = UserSettings::default();
+        s.scan_hz = 999.0;
+        assert!((s.clone().normalized().scan_hz - MAX_SCAN_HZ).abs() < 1e-4);
+        s.scan_hz = 0.01;
+        assert!((s.normalized().scan_hz - MIN_SCAN_HZ).abs() < 1e-4);
+    }
+}

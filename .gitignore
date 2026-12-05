@@ -1,0 +1,5 @@
+/target/
+/locator_index/
+*.dll
+__pycache__/
+*.pyc

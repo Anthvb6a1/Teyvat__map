@@ -1,0 +1,578 @@
+use crate::config::{
+    MARKER_PIN_TIP_Y, MAX_SCAN_HZ, MIN_SCAN_HZ, TILE_SIZE,
+};
+use crate::data::{Marker, MarkerIndex};
+use eframe::egui::{
+    self, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId,
+};
+use lru::LruCache;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{CreateEllipticRgn, SetWindowRgn};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+};
+
+pub const BUBBLE_WINDOW_TITLE: &str = "Teyvat Map Bubble";
+
+#[derive(Debug, Clone)]
+pub enum AppCommand {
+    RestoreFromBubble,
+    ToggleLive,
+    SetScanHz(f32),
+    SetBubbleSize(f32),
+    BubbleMoved([f32; 2]),
+    DisableAutoBubble,
+    RequestTile { tx: i32, ty: i32, tz: i32 },
+    QuitApp,
+}
+
+pub struct SharedMapView {
+    pub total_size: [f64; 2],
+    pub origin: [f64; 2],
+    pub tile_min_z: i32,
+    pub tile_max_z: i32,
+    pub center: [f64; 2],
+    pub player_pos: Option<[f64; 2]>,
+    pub player_footprint_r: f64,
+    pub show_markers: bool,
+    pub show_underground: bool,
+    pub visible_label_ids: HashSet<i64>,
+    pub filter_active: bool,
+    pub markers: Vec<Marker>,
+    pub marker_index: Option<MarkerIndex>,
+    pub tile_textures: LruCache<(i32, i32, i32), TextureHandle>,
+    pub marker_textures: HashMap<(i64, i32, bool), TextureHandle>,
+    pub marker_pin_aspect: f32,
+    pub is_live: bool,
+    pub scan_hz: f32,
+
+    // Bubble configuration & interaction state
+    pub bubble_active: bool,
+    pub bubble_diameter: f32,
+    pub bubble_pos: Option<[f32; 2]>,
+    pub bubble_zoom_factor: f64,
+    pub commands: Vec<AppCommand>,
+
+    // Drag & Win32 region tracking
+    dragging: bool,
+    drag_moved: bool,
+    press_cursor: [i32; 2],
+    press_win_pos: [f32; 2],
+    applied_hwnd: isize,
+    applied_diameter: i32,
+}
+
+impl SharedMapView {
+    pub fn new(bubble_diameter: f32, bubble_pos: Option<[f32; 2]>, scan_hz: f32) -> Self {
+        Self {
+            total_size: [16384.0, 16384.0],
+            origin: [0.0, 0.0],
+            tile_min_z: -4,
+            tile_max_z: 0,
+            center: [0.0, 0.0],
+            player_pos: None,
+            player_footprint_r: 0.0,
+            show_markers: true,
+            show_underground: false,
+            visible_label_ids: HashSet::new(),
+            filter_active: false,
+            markers: Vec::new(),
+            marker_index: None,
+            tile_textures: LruCache::new(std::num::NonZeroUsize::new(800).unwrap()),
+            marker_textures: HashMap::new(),
+            marker_pin_aspect: 124.0 / 134.0,
+            is_live: false,
+            scan_hz,
+            bubble_active: false,
+            bubble_diameter: bubble_diameter.clamp(140.0, 360.0),
+            bubble_pos,
+            bubble_zoom_factor: 1.0,
+            commands: Vec::new(),
+            dragging: false,
+            drag_moved: false,
+            press_cursor: [0, 0],
+            press_win_pos: [100.0, 100.0],
+            applied_hwnd: 0,
+            applied_diameter: 0,
+        }
+    }
+
+    pub fn load_tile_fallback(
+        &mut self,
+        tx: i32,
+        ty: i32,
+        tz: i32,
+    ) -> Option<(&TextureHandle, Rect)> {
+        for n in 1..=3 {
+            let pz = tz - n;
+            if pz < self.tile_min_z - 1 {
+                break;
+            }
+            let factor = 1i32 << n;
+            let px = tx.div_euclid(factor);
+            let py = ty.div_euclid(factor);
+            if self.tile_textures.contains(&(px, py, pz)) {
+                if let Some(tex) = self.tile_textures.peek(&(px, py, pz)) {
+                    let fx = tx.rem_euclid(factor) as f32 / factor as f32;
+                    let fy = ty.rem_euclid(factor) as f32 / factor as f32;
+                    let step = 1.0 / factor as f32;
+                    let uv = Rect::from_min_max(Pos2::new(fx, fy), Pos2::new(fx + step, fy + step));
+                    return Some((tex, uv));
+                }
+            }
+        }
+        None
+    }
+}
+
+pub fn bubble_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("teyvat_map_bubble")
+}
+
+fn find_bubble_hwnd() -> Option<HWND> {
+    let wide: Vec<u16> = BUBBLE_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr()));
+        match hwnd {
+            Ok(h) if !h.0.is_null() => Some(h),
+            _ => None,
+        }
+    }
+}
+
+fn apply_win32_bubble_style_and_rgn(hwnd: HWND, diameter_px: i32, margin_px: i32) {
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = ex_style | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
+        if desired != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        // Circular OS region slightly outside the yellow ring so shadow & border render cleanly
+        // while transparent square corners remain click-through.
+        let pad = (margin_px - 3).max(0);
+        let rgn = CreateEllipticRgn(pad, pad, diameter_px - pad, diameter_px - pad);
+        if !rgn.is_invalid() {
+            // SetWindowRgn takes ownership of `rgn` on success
+            let _ = SetWindowRgn(hwnd, Some(rgn), true);
+        }
+    }
+}
+
+fn get_cursor_screen_xy() -> Option<[i32; 2]> {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            Some([pt.x, pt.y])
+        } else {
+            None
+        }
+    }
+}
+
+pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapView>>) {
+    let (active, diameter, saved_pos) = {
+        let g = shared.lock().unwrap();
+        (g.bubble_active, g.bubble_diameter, g.bubble_pos)
+    };
+    if !active {
+        return;
+    }
+
+    let mut builder = ViewportBuilder::default()
+        .with_title(BUBBLE_WINDOW_TITLE)
+        .with_inner_size([diameter, diameter])
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false);
+
+    if let Some([bx, by]) = saved_pos {
+        builder = builder.with_position([bx, by]);
+    }
+
+    let shared_clone = shared.clone();
+    ctx.show_viewport_deferred(bubble_viewport_id(), builder, move |b_ui, _class| {
+        let b_ctx = b_ui.ctx().clone();
+        let margin = 6.0f32;
+        let ppp = b_ctx.pixels_per_point();
+
+        {
+            let mut st = shared_clone.lock().unwrap();
+            if !st.bubble_active {
+                b_ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            let target_px = (st.bubble_diameter * ppp).round() as i32;
+            if let Some(hwnd) = find_bubble_hwnd() {
+                let hwnd_val = hwnd.0 as isize;
+                if st.applied_hwnd != hwnd_val || st.applied_diameter != target_px {
+                    apply_win32_bubble_style_and_rgn(hwnd, target_px, (margin * ppp).round() as i32);
+                    st.applied_hwnd = hwnd_val;
+                    st.applied_diameter = target_px;
+                }
+            }
+        }
+
+        let frame = egui::Frame::NONE.fill(Color32::TRANSPARENT);
+        egui::CentralPanel::default().frame(frame).show(b_ui, |ui| {
+            let rect = ui.max_rect();
+            let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+
+            // Handle free dragging via Win32 cursor pos
+            let outer_min = b_ctx.input(|i| i.viewport().outer_rect.map(|r| [r.min.x, r.min.y]));
+            let (primary_pressed, primary_down, primary_released, scroll_y) = b_ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.smooth_scroll_delta.y,
+                )
+            });
+
+            if scroll_y.abs() > 0.0 {
+                let mut st = shared_clone.lock().unwrap();
+                let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                st.bubble_zoom_factor = (st.bubble_zoom_factor * factor).clamp(0.5, 2.5);
+                b_ctx.request_repaint();
+            }
+
+            if resp.hovered() && primary_pressed {
+                if let Some(cur) = get_cursor_screen_xy() {
+                    let mut st = shared_clone.lock().unwrap();
+                    st.dragging = true;
+                    st.drag_moved = false;
+                    st.press_cursor = cur;
+                    if let Some(pos) = outer_min.or(st.bubble_pos) {
+                        st.press_win_pos = pos;
+                    }
+                }
+            }
+
+            let mut wake_root = false;
+            {
+                let mut st = shared_clone.lock().unwrap();
+                if st.dragging && primary_down {
+                    if let Some(cur) = get_cursor_screen_xy() {
+                        let dx_px = cur[0] - st.press_cursor[0];
+                        let dy_px = cur[1] - st.press_cursor[1];
+                        if !st.drag_moved && (dx_px.abs() + dy_px.abs()) >= 6 {
+                            st.drag_moved = true;
+                        }
+                        if st.drag_moved {
+                            let nx = st.press_win_pos[0] + dx_px as f32 / ppp;
+                            let ny = st.press_win_pos[1] + dy_px as f32 / ppp;
+                            st.bubble_pos = Some([nx, ny]);
+                            b_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(nx, ny)));
+                        }
+                    }
+                } else if st.dragging && primary_released {
+                    let moved = st.drag_moved;
+                    st.dragging = false;
+                    st.drag_moved = false;
+                    if moved {
+                        if let Some(pos) = outer_min.or(st.bubble_pos) {
+                            st.bubble_pos = Some(pos);
+                            st.commands.push(AppCommand::BubbleMoved(pos));
+                            wake_root = true;
+                        }
+                    } else if resp.hovered() {
+                        st.commands.push(AppCommand::RestoreFromBubble);
+                        wake_root = true;
+                    }
+                }
+            }
+
+            // Right-click context menu
+            resp.context_menu(|ui| {
+                let (is_live, cur_hz, cur_dia) = {
+                    let st = shared_clone.lock().unwrap();
+                    (st.is_live, st.scan_hz, st.bubble_diameter)
+                };
+
+                if ui.button("Mở bản đồ đầy đủ").clicked() {
+                    shared_clone.lock().unwrap().commands.push(AppCommand::RestoreFromBubble);
+                    wake_root = true;
+                    ui.close();
+                }
+                let live_label = if is_live {
+                    "✓ Theo dõi live [L]"
+                } else {
+                    "  Theo dõi live [L]"
+                };
+                if ui.button(live_label).clicked() {
+                    shared_clone.lock().unwrap().commands.push(AppCommand::ToggleLive);
+                    wake_root = true;
+                    ui.close();
+                }
+                if ui.button("Đặt lại vùng vòng vàng (1:1)").clicked() {
+                    shared_clone.lock().unwrap().bubble_zoom_factor = 1.0;
+                    ui.close();
+                }
+
+                ui.separator();
+                ui.label(format!("Tần số quét ({cur_hz:.1} Hz):"));
+                ui.horizontal(|ui| {
+                    for hz in [1.0f32, 2.0, 4.0, 8.0] {
+                        let selected = (cur_hz - hz).abs() < 0.1;
+                        if ui.selectable_label(selected, format!("{hz:.0}Hz")).clicked() {
+                            shared_clone
+                                .lock()
+                                .unwrap()
+                                .commands
+                                .push(AppCommand::SetScanHz(hz.clamp(MIN_SCAN_HZ, MAX_SCAN_HZ)));
+                            wake_root = true;
+                            ui.close();
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.label("Kích thước bong bóng:");
+                ui.horizontal(|ui| {
+                    for (lbl, sz) in [("Nhỏ", 170.0f32), ("Vừa", 220.0), ("Lớn", 280.0)] {
+                        let selected = (cur_dia - sz).abs() <= 10.0;
+                        if ui.selectable_label(selected, lbl).clicked() {
+                            shared_clone
+                                .lock()
+                                .unwrap()
+                                .commands
+                                .push(AppCommand::SetBubbleSize(sz));
+                            wake_root = true;
+                            ui.close();
+                        }
+                    }
+                });
+
+                ui.separator();
+                if ui.button("Tắt tự động bong bóng").clicked() {
+                    shared_clone
+                        .lock()
+                        .unwrap()
+                        .commands
+                        .push(AppCommand::DisableAutoBubble);
+                    wake_root = true;
+                    ui.close();
+                }
+                if ui.button("Thoát ứng dụng").clicked() {
+                    shared_clone.lock().unwrap().commands.push(AppCommand::QuitApp);
+                    wake_root = true;
+                    ui.close();
+                }
+            });
+
+            // Paint circular map content inside the yellow footprint ring
+            let painter = ui.painter_at(rect);
+            let need_tiles = paint_bubble_contents(&painter, rect, margin, &shared_clone);
+            if wake_root || need_tiles {
+                b_ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        });
+    });
+}
+
+fn paint_bubble_contents(
+    painter: &Painter,
+    rect: Rect,
+    margin: f32,
+    shared: &Arc<Mutex<SharedMapView>>,
+) -> bool {
+    let center_ui = rect.center();
+    let bubble_r = (rect.width().min(rect.height()) * 0.5 - margin).max(20.0);
+
+    // Subtle dark outer shadow
+    painter.circle_filled(
+        center_ui + Vec2::new(0.0, 1.0),
+        bubble_r + 3.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+    );
+    painter.circle_filled(center_ui, bubble_r, Color32::from_rgb(15, 18, 25));
+
+    let mut st = shared.lock().unwrap();
+    let world_center = st.player_pos.unwrap_or(st.center);
+    let base_r = if st.player_pos.is_some() && st.player_footprint_r >= 20.0 {
+        st.player_footprint_r
+    } else {
+        142.0
+    };
+    let world_r = (base_r / st.bubble_zoom_factor).max(24.0);
+    let s = bubble_r as f64 / world_r;
+    let zoom = s.max(1e-4).log2();
+    let tz = (zoom + 0.5)
+        .floor()
+        .clamp(st.tile_min_z as f64, st.tile_max_z as f64) as i32;
+    let tile_map_size = TILE_SIZE as f64 / 2.0f64.powi(tz);
+    let draw_size = (TILE_SIZE as f64 * 2.0f64.powf(zoom - tz as f64)) as f32;
+    let [ox, oy] = st.origin;
+
+    let left = world_center[0] - world_r;
+    let top = world_center[1] - world_r;
+    let right = world_center[0] + world_r;
+    let bottom = world_center[1] + world_r;
+
+    let tx_min = ((left + ox) / tile_map_size).floor().max(0.0) as i32;
+    let tx_max = ((right + ox) / tile_map_size).floor().max(0.0) as i32;
+    let ty_min = ((top + oy) / tile_map_size).floor().max(0.0) as i32;
+    let ty_max = ((bottom + oy) / tile_map_size).floor().max(0.0) as i32;
+    let max_tx = (st.total_size[0] / TILE_SIZE as f64 * 2.0f64.powi(tz)).ceil() as i32;
+    let max_ty = (st.total_size[1] / TILE_SIZE as f64 * 2.0f64.powi(tz)).ceil() as i32;
+    let tx_max = tx_max.min(max_tx);
+    let ty_max = ty_max.min(max_ty);
+
+    let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let mut missing_tiles = Vec::new();
+
+    // Circularly mask tiles & markers by checking bounding distance or painting clipped quads.
+    // Note: egui::Painter clips cleanly to `clip_rect`, and the Win32 circular `SetWindowRgn` clips
+    // the outer perimeter to an exact smooth circle matching the yellow border!
+    for tx in tx_min..=tx_max {
+        for ty in ty_min..=ty_max {
+            let tile_mx = tx as f64 * tile_map_size - ox;
+            let tile_my = ty as f64 * tile_map_size - oy;
+            let sx = center_ui.x + ((tile_mx - world_center[0]) * s) as f32;
+            let sy = center_ui.y + ((tile_my - world_center[1]) * s) as f32;
+            let tile_rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::splat(draw_size + 0.75));
+
+            if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)).cloned() {
+                painter.image(tex.id(), tile_rect, full_uv, Color32::WHITE);
+            } else {
+                let fb_info = st
+                    .load_tile_fallback(tx, ty, tz)
+                    .map(|(tex, uv)| (tex.id(), uv));
+                if let Some((tex_id, uv)) = fb_info {
+                    painter.image(tex_id, tile_rect, uv, Color32::WHITE);
+                } else {
+                    painter.rect_filled(tile_rect, CornerRadius::ZERO, Color32::from_rgb(25, 30, 40));
+                }
+                missing_tiles.push((tx, ty, tz));
+            }
+        }
+    }
+
+    let had_missing = !missing_tiles.is_empty();
+    for (tx, ty, tz) in missing_tiles {
+        st.commands.push(AppCommand::RequestTile { tx, ty, tz });
+    }
+
+    // Markers inside circle
+    if st.show_markers {
+        let mut indices = Vec::new();
+        if let Some(index) = &st.marker_index {
+            index.query(left, top, right, bottom, &mut indices);
+        }
+        let icon_size = ((bubble_r * 0.26).round() as i32).clamp(18, 32);
+        let mut drawn_markers = 0usize;
+        for idx in indices {
+            let m = &st.markers[idx];
+            if !st.show_underground && m.underground {
+                continue;
+            }
+            if st.filter_active && !st.visible_label_ids.contains(&m.label_id) {
+                continue;
+            }
+            let dx = ((m.x - world_center[0]) * s) as f32;
+            let dy = ((m.y - world_center[1]) * s) as f32;
+            if dx * dx + dy * dy > bubble_r * bubble_r {
+                continue;
+            }
+            let msx = center_ui.x + dx;
+            let msy = center_ui.y + dy;
+            if let Some(tex) = st.marker_textures.get(&(m.label_id, icon_size, m.underground)) {
+                let sz = tex.resolution_vec2();
+                let tip_y = if m.underground { 1.0 } else { MARKER_PIN_TIP_Y };
+                let m_rect = Rect::from_min_size(
+                    Pos2::new(msx - sz.x * 0.5, msy - sz.y * tip_y),
+                    sz,
+                );
+                painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
+            } else {
+                let pin_w = (icon_size as f32 * st.marker_pin_aspect).round().max(1.0);
+                painter.circle_filled(
+                    Pos2::new(msx, msy - icon_size as f32 * 0.5),
+                    pin_w * 0.35,
+                    Color32::from_rgb(56, 189, 248),
+                );
+            }
+            drawn_markers += 1;
+            if drawn_markers >= 350 {
+                break;
+            }
+        }
+    }
+
+    // Center player beacon
+    painter.circle_filled(
+        center_ui,
+        11.0,
+        Color32::from_rgba_unmultiplied(34, 197, 94, 70),
+    );
+    let tick_stroke = Stroke::new(1.4, Color32::from_rgba_unmultiplied(248, 250, 252, 225));
+    painter.line_segment(
+        [center_ui + Vec2::new(-10.0, 0.0), center_ui + Vec2::new(-6.0, 0.0)],
+        tick_stroke,
+    );
+    painter.line_segment(
+        [center_ui + Vec2::new(6.0, 0.0), center_ui + Vec2::new(10.0, 0.0)],
+        tick_stroke,
+    );
+    painter.line_segment(
+        [center_ui + Vec2::new(0.0, -10.0), center_ui + Vec2::new(0.0, -6.0)],
+        tick_stroke,
+    );
+    painter.line_segment(
+        [center_ui + Vec2::new(0.0, 6.0), center_ui + Vec2::new(0.0, 10.0)],
+        tick_stroke,
+    );
+    painter.circle(
+        center_ui,
+        5.0,
+        Color32::from_rgb(34, 197, 94),
+        Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 23, 42, 240)),
+    );
+    painter.circle_stroke(
+        center_ui,
+        3.8,
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 235)),
+    );
+
+    // Yellow outer footprint ring
+    painter.circle_stroke(
+        center_ui,
+        bubble_r,
+        Stroke::new(4.2, Color32::from_rgba_unmultiplied(15, 23, 42, 230)),
+    );
+    painter.circle_stroke(
+        center_ui,
+        bubble_r,
+        Stroke::new(2.4, Color32::from_rgba_unmultiplied(250, 204, 21, 240)),
+    );
+
+    if st.is_live {
+        let dot = center_ui + Vec2::new((bubble_r - 1.0) * 0.7071, -(bubble_r - 1.0) * 0.7071);
+        painter.circle(
+            dot,
+            5.0,
+            Color32::from_rgb(34, 197, 94),
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 23, 42, 245)),
+        );
+    }
+    had_missing
+}

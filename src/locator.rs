@@ -1,0 +1,2221 @@
+use crate::config::{default_cache_index_dir, LOCATOR_Z0_TILE_OFFSET_PX};
+use memmap2::Mmap;
+use opencv::{
+    core::{
+        self, AlgorithmHint, KeyPoint, Mat, Ptr, Rect, Scalar, Size, Vector, CV_32F, CV_32FC1,
+        CV_32S, CV_8UC1, CV_8UC3,
+    },
+    features2d::{BFMatcher, Feature2DTrait, SIFT},
+    flann, imgcodecs, imgproc,
+    prelude::*,
+};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use zip::ZipArchive;
+
+pub const HUD_REF_W: f64 = 1920.0;
+pub const HUD_REF_H: f64 = 1080.0;
+pub const HUD_CX: f64 = 167.0;
+pub const HUD_CY: f64 = 123.0;
+pub const HUD_RADIUS: f64 = 85.0;
+pub const NORM_RADIUS: i32 = 85;
+
+pub const CANVAS_W: usize = 14336;
+pub const CANVAS_H: usize = 12288;
+
+#[derive(Debug, Clone)]
+pub struct LocateTimings {
+    pub preprocess_ms: f64,
+    pub sift_ms: f64,
+    pub flann_ms: f64,
+    pub voting_ransac_ms: f64,
+}
+
+pub struct ExtractedMinimap {
+    pub crop_gray: Mat,
+    pub mask_u8: Mat,
+    pub center: (i32, i32),
+    pub r_in: i32,
+    pub r: i32,
+    pub mode: String,
+    pub has_cyan_arrow: bool,
+}
+
+pub struct TrackingSession {
+    pub last_z0: (f64, f64),
+    pub last_scale_z1: f64,
+    pub last_crop_gray: Option<Mat>,
+    pub last_anchor_ts: Instant,
+    pub odometry_streak: u32,
+    pub lost_frames: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocateResult {
+    pub x_z1: f64,
+    pub y_z1: f64,
+    pub x_z0: f64,
+    pub y_z0: f64,
+    pub scale_z1: f64,
+    pub scale_z0: f64,
+    pub angle_deg: f64,
+    pub inliers: usize,
+    pub total_candidates: usize,
+    pub reproj_err: f64,
+    pub minimap_center: (i32, i32),
+    pub minimap_radius: i32,
+    pub footprint_radius_z0: f64,
+    pub crop_mode: String,
+    pub stage: String,
+    pub elapsed_ms: f64,
+    pub timings: LocateTimings,
+}
+
+pub fn locator_z0_to_map_xy(x_z0: f64, y_z0: f64, origin: [f64; 2]) -> [f64; 2] {
+    [
+        x_z0 + LOCATOR_Z0_TILE_OFFSET_PX - origin[0],
+        y_z0 + LOCATOR_Z0_TILE_OFFSET_PX - origin[1],
+    ]
+}
+
+pub fn read_image_unicode(path: &Path) -> Result<Mat, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Không đọc được ảnh {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("Tệp ảnh rỗng.".to_string());
+    }
+    let buf = Vector::<u8>::from_slice(&bytes);
+    let mat = imgcodecs::imdecode(&buf, imgcodecs::IMREAD_COLOR)
+        .map_err(|e| format!("Lỗi giải mã ảnh: {e}"))?;
+    if mat.empty() {
+        return Err("Không giải mã được tệp ảnh đầu vào.".to_string());
+    }
+    Ok(mat)
+}
+
+pub fn mat_from_bgr_bytes(bgr: &[u8], width: i32, height: i32) -> Result<Mat, String> {
+    if width <= 0 || height <= 0 || bgr.len() < (width * height * 3) as usize {
+        return Err("Dữ liệu ảnh BGR không hợp lệ.".to_string());
+    }
+    let mut mat = Mat::new_rows_cols_with_default(height, width, CV_8UC3, Scalar::all(0.0))
+        .map_err(|e| format!("Mat alloc error: {e}"))?;
+    let dst = mat.data_bytes_mut().map_err(|e| format!("Mat data_bytes_mut: {e}"))?;
+    let need = (width * height * 3) as usize;
+    dst[..need].copy_from_slice(&bgr[..need]);
+    Ok(mat)
+}
+
+struct NpyHeader {
+    descr: String,
+    shape: Vec<usize>,
+    data_offset: usize,
+}
+
+fn parse_npy_header(buf: &[u8]) -> Result<NpyHeader, String> {
+    if buf.len() < 10 || &buf[..6] != b"\x93NUMPY" {
+        return Err("Invalid NPY magic header".to_string());
+    }
+    let major = buf[6];
+    let (header_len, header_start) = match major {
+        1 => (u16::from_le_bytes([buf[8], buf[9]]) as usize, 10usize),
+        2 | 3 => {
+            if buf.len() < 12 {
+                return Err("Truncated NPY v2 header".to_string());
+            }
+            (
+                u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize,
+                12usize,
+            )
+        }
+        _ => return Err(format!("Unsupported NPY version {major}")),
+    };
+    let data_offset = header_start + header_len;
+    if buf.len() < data_offset {
+        return Err("Truncated NPY header payload".to_string());
+    }
+    let hdr_str = String::from_utf8_lossy(&buf[header_start..data_offset]);
+
+    let descr = extract_quoted_field(&hdr_str, "'descr'")
+        .or_else(|| extract_quoted_field(&hdr_str, "\"descr\""))
+        .ok_or_else(|| "Missing descr in NPY header".to_string())?;
+    let shape = extract_shape(&hdr_str)?;
+
+    Ok(NpyHeader {
+        descr,
+        shape,
+        data_offset,
+    })
+}
+
+fn extract_quoted_field(hdr: &str, key: &str) -> Option<String> {
+    let pos = hdr.find(key)?;
+    let rest = &hdr[pos + key.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let quote = after.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let inner = &after[quote.len_utf8()..];
+    let end = inner.find(quote)?;
+    Some(inner[..end].to_string())
+}
+
+fn extract_shape(hdr: &str) -> Result<Vec<usize>, String> {
+    let pos = hdr
+        .find("'shape'")
+        .or_else(|| hdr.find("\"shape\""))
+        .ok_or_else(|| "Missing shape in NPY header".to_string())?;
+    let rest = &hdr[pos..];
+    let lp = rest.find('(').ok_or_else(|| "Missing '(' in NPY shape".to_string())?;
+    let rp = rest[lp + 1..]
+        .find(')')
+        .ok_or_else(|| "Missing ')' in NPY shape".to_string())?;
+    let inner = rest[lp + 1..lp + 1 + rp].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dims = Vec::new();
+    for tok in inner.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        dims.push(
+            t.parse::<usize>()
+                .map_err(|e| format!("Invalid shape dim '{t}': {e}"))?,
+        );
+    }
+    Ok(dims)
+}
+
+fn read_npy_f32_bytes(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f32>), String> {
+    let hdr = parse_npy_header(bytes)?;
+    if hdr.descr != "<f4" && hdr.descr != "f4" {
+        return Err(format!("Unsupported float32 descr: {}", hdr.descr));
+    }
+    let count: usize = hdr.shape.iter().copied().product::<usize>().max(1);
+    let data = &bytes[hdr.data_offset..];
+    if data.len() < count * 4 {
+        return Err("Truncated NPY f32 payload".to_string());
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in data[..count * 4].chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok((hdr.shape, out))
+}
+
+fn write_npy_u8(path: &Path, rows: usize, cols: usize, data: &[u8]) -> Result<(), String> {
+    let dict = format!(
+        "{{'descr': '|u1', 'fortran_order': False, 'shape': ({rows}, {cols}), }}"
+    );
+    let mut hdr_bytes = dict.into_bytes();
+    let total_unpadded = 10 + hdr_bytes.len() + 1;
+    let pad = (64 - (total_unpadded % 64)) % 64;
+    hdr_bytes.extend(std::iter::repeat_n(b' ', pad));
+    hdr_bytes.push(b'\n');
+
+    let mut out = Vec::with_capacity(10 + hdr_bytes.len() + data.len());
+    out.extend_from_slice(b"\x93NUMPY\x01\x00");
+    out.extend_from_slice(&(hdr_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(data);
+    std::fs::write(path, &out).map_err(|e| format!("Write {}: {e}", path.display()))
+}
+
+fn encode_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
+    let shape_str = match shape.len() {
+        0 => "()".to_string(),
+        1 => format!("({},)", shape[0]),
+        _ => {
+            let parts: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            format!("({})", parts.join(", "))
+        }
+    };
+    let dict = format!(
+        "{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_str}, }}"
+    );
+    let mut hdr_bytes = dict.into_bytes();
+    let total_unpadded = 10 + hdr_bytes.len() + 1;
+    let pad = (64 - (total_unpadded % 64)) % 64;
+    hdr_bytes.extend(std::iter::repeat_n(b' ', pad));
+    hdr_bytes.push(b'\n');
+
+    let mut out = Vec::with_capacity(10 + hdr_bytes.len() + data.len() * 4);
+    out.extend_from_slice(b"\x93NUMPY\x01\x00");
+    out.extend_from_slice(&(hdr_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    for &v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub struct TeyvatMinimapLocator {
+    // Drop flann before descriptors because OpenCV FLANN can hold a reference to the training Mat.
+    flann: flann::Index,
+    descriptors: Mat,
+    pts: Vec<[f32; 2]>,
+    sizes: Vec<f32>,
+    angles: Vec<f32>,
+    z1_to_z0: f64,
+    map_mmap: Mmap,
+    map_data_offset: usize,
+    map_h: usize,
+    map_w: usize,
+    sift: Ptr<SIFT>,
+    sift_local: Ptr<SIFT>,
+    bf: Ptr<BFMatcher>,
+}
+
+impl TeyvatMinimapLocator {
+    pub fn load(index_dir: &Path) -> Result<Self, String> {
+        let meta_path = index_dir.join("index_meta.npz");
+        let map_path = index_dir.join("map_z1_gray.npy");
+
+        let meta_file =
+            File::open(&meta_path).map_err(|e| format!("Không mở được {}: {e}", meta_path.display()))?;
+        let mut archive =
+            ZipArchive::new(meta_file).map_err(|e| format!("Lỗi đọc zip npz: {e}"))?;
+
+        let read_entry = |arch: &mut ZipArchive<File>, name: &str| -> Result<(Vec<usize>, Vec<f32>), String> {
+            let mut f = arch
+                .by_name(name)
+                .map_err(|e| format!("Thiếu entry {name} trong npz: {e}"))?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)
+                .map_err(|e| format!("Lỗi đọc {name}: {e}"))?;
+            read_npy_f32_bytes(&buf)
+        };
+
+        let (pts_shape, pts_flat) = read_entry(&mut archive, "pts.npy")?;
+        if pts_shape.len() != 2 || pts_shape[1] != 2 {
+            return Err(format!("Shape pts.npy không hợp lệ: {:?}", pts_shape));
+        }
+        let n_kp = pts_shape[0];
+        let mut pts = Vec::with_capacity(n_kp);
+        for chunk in pts_flat.chunks_exact(2) {
+            pts.push([chunk[0], chunk[1]]);
+        }
+
+        let (_, sizes) = read_entry(&mut archive, "sizes.npy")?;
+        let (_, angles) = read_entry(&mut archive, "angles.npy")?;
+        let (desc_shape, desc_flat) = read_entry(&mut archive, "descriptors.npy")?;
+        if desc_shape.len() != 2 || desc_shape[0] != n_kp || desc_shape[1] != 128 {
+            return Err(format!("Shape descriptors.npy không hợp lệ: {:?}", desc_shape));
+        }
+        let z1_to_z0 = read_entry(&mut archive, "z1_scale_to_z0.npy")
+            .ok()
+            .and_then(|(_, v)| v.first().copied())
+            .unwrap_or(2.0) as f64;
+
+        let mut descriptors =
+            Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0))
+                .map_err(|e| format!("Mat descriptors error: {e}"))?;
+        {
+            let dst = descriptors
+                .data_bytes_mut()
+                .map_err(|e| format!("descriptors bytes_mut: {e}"))?;
+            for (dst_chunk, &val) in dst.chunks_exact_mut(4).zip(desc_flat.iter()) {
+                dst_chunk.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        // Memory-map map_z1_gray.npy
+        let map_file =
+            File::open(&map_path).map_err(|e| format!("Không mở được {}: {e}", map_path.display()))?;
+        let map_mmap = unsafe { Mmap::map(&map_file) }
+            .map_err(|e| format!("Mmap map_z1_gray.npy lỗi: {e}"))?;
+        let hdr_len = map_mmap.len().min(512);
+        let map_hdr = parse_npy_header(&map_mmap[..hdr_len])?;
+        if map_hdr.descr != "|u1" || map_hdr.shape.len() != 2 {
+            return Err(format!(
+                "Định dạng map_z1_gray.npy không hợp lệ: {} {:?}",
+                map_hdr.descr, map_hdr.shape
+            ));
+        }
+        let map_h = map_hdr.shape[0];
+        let map_w = map_hdr.shape[1];
+
+        // Load or build FLANN KD-tree index
+        let flann = Self::load_or_build_flann(index_dir, &descriptors)?;
+
+        let sift = SIFT::create(1200, 3, 0.015, 10.0, 1.6, false)
+            .map_err(|e| format!("SIFT create error: {e}"))?;
+        let sift_local = SIFT::create(900, 3, 0.015, 10.0, 1.6, false)
+            .map_err(|e| format!("SIFT local create error: {e}"))?;
+        let bf = BFMatcher::create(core::NORM_L2, false)
+            .map_err(|e| format!("BFMatcher create error: {e}"))?;
+
+        Ok(Self {
+            flann,
+            descriptors,
+            pts,
+            sizes,
+            angles,
+            z1_to_z0,
+            map_mmap,
+            map_data_offset: map_hdr.data_offset,
+            map_h,
+            map_w,
+            sift,
+            sift_local,
+            bf,
+        })
+    }
+
+    fn load_or_build_flann(index_dir: &Path, descriptors: &Mat) -> Result<flann::Index, String> {
+        for name in ["flann_rs.index", "flann.index"] {
+            let p = index_dir.join(name);
+            if p.is_file() {
+                if let Ok(mut idx) = flann::Index::default() {
+                    if idx.load(descriptors, &*p.to_string_lossy()).unwrap_or(false) {
+                        return Ok(idx);
+                    }
+                }
+            }
+        }
+        let kd = flann::KDTreeIndexParams::new(4)
+            .map_err(|e| format!("KDTreeIndexParams error: {e}"))?;
+        let params: flann::IndexParams = kd.into();
+        let idx = flann::Index::new(
+            descriptors,
+            &params,
+            flann::flann_distance_t::FLANN_DIST_EUCLIDEAN,
+        )
+        .map_err(|e| format!("FLANN Index::new error: {e}"))?;
+        let save_dir = if index_dir.is_dir() {
+            index_dir.to_path_buf()
+        } else {
+            default_cache_index_dir()
+        };
+        let _ = idx.save(&*save_dir.join("flann_rs.index").to_string_lossy());
+        Ok(idx)
+    }
+
+    pub fn keypoint_count(&self) -> usize {
+        self.pts.len()
+    }
+
+    fn read_map_patch(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Result<Mat, String> {
+        let pw = x1 - x0;
+        let ph = y1 - y0;
+        let mut patch = Mat::new_rows_cols_with_default(ph as i32, pw as i32, CV_8UC1, Scalar::all(0.0))
+            .map_err(|e| format!("Patch alloc error: {e}"))?;
+        let dst = patch.data_bytes_mut().map_err(|e| format!("Patch bytes_mut: {e}"))?;
+        for row in 0..ph {
+            let src_start = self.map_data_offset + (y0 + row) * self.map_w + x0;
+            let src_end = src_start + pw;
+            let dst_start = row * pw;
+            dst[dst_start..dst_start + pw].copy_from_slice(&self.map_mmap[src_start..src_end]);
+        }
+        Ok(patch)
+    }
+
+    pub fn extract_minimap(
+        img_bgr: &Mat,
+        full_size: Option<(i32, i32)>,
+    ) -> Result<ExtractedMinimap, String> {
+        let w = img_bgr.cols();
+        let h = img_bgr.rows();
+        if w < 48 || h < 48 {
+            return Err("Ảnh đầu vào quá nhỏ.".to_string());
+        }
+
+        let (cx, cy, r_in, mode, has_cyan_arrow) = if full_size.is_some() || (w >= 640 && h >= 360) {
+            let (fw, fh) = full_size.unwrap_or((w, h));
+            let s = (fw as f64 / HUD_REF_W).min(fh as f64 / HUD_REF_H);
+            let mut cx = (HUD_CX * s).round() as i32;
+            let mut cy = (HUD_CY * s).round() as i32;
+            let r_est = ((HUD_RADIUS * s).round() as i32).max(24);
+            let pad = ((12.0 * s).round() as i32).max(6);
+            let mut found_arrow = false;
+
+            let x0 = (cx - pad).max(0);
+            let y0 = (cy - pad).max(0);
+            let x1 = (cx + pad).min(w);
+            let y1 = (cy + pad).min(h);
+            if x1 > x0 && y1 > y0 {
+                let roi = Mat::roi(img_bgr, Rect::new(x0, y0, x1 - x0, y1 - y0))
+                    .map_err(|e| format!("ROI error: {e}"))?;
+                let mut sub_hsv = Mat::default();
+                imgproc::cvt_color(
+                    &roi,
+                    &mut sub_hsv,
+                    imgproc::COLOR_BGR2HSV,
+                    0,
+                    AlgorithmHint::ALGO_HINT_DEFAULT,
+                )
+                .map_err(|e| format!("cvtColor HSV: {e}"))?;
+                let mut mask_cyan = Mat::default();
+                core::in_range(
+                    &sub_hsv,
+                    &Scalar::new(85.0, 160.0, 160.0, 0.0),
+                    &Scalar::new(105.0, 255.0, 255.0, 0.0),
+                    &mut mask_cyan,
+                )
+                .map_err(|e| format!("inRange: {e}"))?;
+
+                let mut labels = Mat::default();
+                let mut stats = Mat::default();
+                let mut centroids = Mat::default();
+                let num_labels = imgproc::connected_components_with_stats(
+                    &mask_cyan,
+                    &mut labels,
+                    &mut stats,
+                    &mut centroids,
+                    8,
+                    CV_32S,
+                )
+                .map_err(|e| format!("CC stats: {e}"))?;
+                if num_labels > 1 {
+                    let mut best_label = 1;
+                    let mut best_area = -1;
+                    for lbl in 1..num_labels {
+                        let area = *stats
+                            .at_2d::<i32>(lbl, imgproc::CC_STAT_AREA)
+                            .unwrap_or(&0);
+                        if area > best_area {
+                            best_area = area;
+                            best_label = lbl;
+                        }
+                    }
+                    if best_area >= 5 {
+                        found_arrow = true;
+                        let c_x = *centroids.at_2d::<f64>(best_label, 0).unwrap_or(&0.0);
+                        let c_y = *centroids.at_2d::<f64>(best_label, 1).unwrap_or(&0.0);
+                        cx = x0 + c_x.round() as i32;
+                        cy = y0 + c_y.round() as i32;
+                    }
+                }
+            }
+            let r_in = r_est.min(cx).min(cy).min(w - cx).min(h - cy);
+            (cx, cy, r_in, "fullscreen_hud".to_string(), found_arrow)
+        } else {
+            let mut hsv = Mat::default();
+            imgproc::cvt_color(
+                img_bgr,
+                &mut hsv,
+                imgproc::COLOR_BGR2HSV,
+                0,
+                AlgorithmHint::ALGO_HINT_DEFAULT,
+            )
+            .map_err(|e| format!("cvtColor HSV: {e}"))?;
+            let mut mask_cyan = Mat::default();
+            core::in_range(
+                &hsv,
+                &Scalar::new(85.0, 160.0, 160.0, 0.0),
+                &Scalar::new(105.0, 255.0, 255.0, 0.0),
+                &mut mask_cyan,
+            )
+            .map_err(|e| format!("inRange: {e}"))?;
+
+            // Keep central 50% only
+            let y_top = h / 4;
+            let y_bot = 3 * h / 4;
+            let x_left = w / 4;
+            let x_right = 3 * w / 4;
+            if let Ok(mask_bytes) = mask_cyan.data_bytes_mut() {
+                let stride = w as usize;
+                for y in 0..h as usize {
+                    let row = &mut mask_bytes[y * stride..(y + 1) * stride];
+                    if (y as i32) < y_top || (y as i32) >= y_bot {
+                        row.fill(0);
+                    } else {
+                        row[..x_left as usize].fill(0);
+                        row[x_right as usize..].fill(0);
+                    }
+                }
+            }
+
+            let mut cx = w / 2;
+            let mut cy = h / 2;
+            let mut found_arrow = false;
+            let mut labels = Mat::default();
+            let mut stats = Mat::default();
+            let mut centroids = Mat::default();
+            let num_labels = imgproc::connected_components_with_stats(
+                &mask_cyan,
+                &mut labels,
+                &mut stats,
+                &mut centroids,
+                8,
+                CV_32S,
+            )
+            .map_err(|e| format!("CC stats: {e}"))?;
+            if num_labels > 1 {
+                let mut best_label = 1;
+                let mut best_area = -1;
+                for lbl in 1..num_labels {
+                    let area = *stats
+                        .at_2d::<i32>(lbl, imgproc::CC_STAT_AREA)
+                        .unwrap_or(&0);
+                    if area > best_area {
+                        best_area = area;
+                        best_label = lbl;
+                    }
+                }
+                if best_area >= 10 {
+                    found_arrow = true;
+                    let c_x = *centroids.at_2d::<f64>(best_label, 0).unwrap_or(&0.0);
+                    let c_y = *centroids.at_2d::<f64>(best_label, 1).unwrap_or(&0.0);
+                    cx = c_x.round() as i32;
+                    cy = c_y.round() as i32;
+                }
+            }
+            let r_in = NORM_RADIUS.min(cx).min(cy).min(w - cx).min(h - cy);
+            (cx, cy, r_in, "cropped_minimap".to_string(), found_arrow)
+        };
+
+        if r_in < 24 {
+            return Err(format!(
+                "Không tìm thấy vùng minimap hợp lệ (tâm ({cx}, {cy}), bán kính {r_in})."
+            ));
+        }
+
+        let crop_roi = Mat::roi(
+            img_bgr,
+            Rect::new(cx - r_in, cy - r_in, 2 * r_in, 2 * r_in),
+        )
+        .map_err(|e| format!("Crop ROI error: {e}"))?;
+        let (crop, r) = if r_in < NORM_RADIUS {
+            let mut resized = Mat::default();
+            imgproc::resize(
+                &crop_roi,
+                &mut resized,
+                Size::new(2 * NORM_RADIUS, 2 * NORM_RADIUS),
+                0.0,
+                0.0,
+                imgproc::INTER_CUBIC,
+            )
+            .map_err(|e| format!("Resize error: {e}"))?;
+            (resized, NORM_RADIUS)
+        } else {
+            (crop_roi.try_clone().map_err(|e| format!("Clone crop: {e}"))?, r_in)
+        };
+
+        let mut crop_gray = Mat::default();
+        imgproc::cvt_color(
+            &crop,
+            &mut crop_gray,
+            imgproc::COLOR_BGR2GRAY,
+            0,
+            AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .map_err(|e| format!("cvtColor GRAY: {e}"))?;
+        let mut crop_hsv = Mat::default();
+        imgproc::cvt_color(
+            &crop,
+            &mut crop_hsv,
+            imgproc::COLOR_BGR2HSV,
+            0,
+            AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .map_err(|e| format!("cvtColor HSV: {e}"))?;
+
+        let side = (2 * r) as usize;
+        let mut mask_u8 = Mat::new_rows_cols_with_default(side as i32, side as i32, CV_8UC1, Scalar::all(0.0))
+            .map_err(|e| format!("Mask alloc error: {e}"))?;
+        let r_arrow = (0.21 * r as f64).round().max(12.0) as i32;
+        let r_outer2 = (r - 2) * (r - 2);
+        let r_arrow2 = r_arrow * r_arrow;
+
+        let hsv_bytes = crop_hsv.data_bytes().map_err(|e| format!("hsv bytes: {e}"))?;
+        let mask_bytes = mask_u8.data_bytes_mut().map_err(|e| format!("mask bytes: {e}"))?;
+
+        for y in 0..side {
+            let dy = y as i32 - r;
+            let dy2 = dy * dy;
+            for x in 0..side {
+                let dx = x as i32 - r;
+                let dist2 = dx * dx + dy2;
+                let idx = y * side + x;
+                let s_val = hsv_bytes[idx * 3 + 1];
+                let v_val = hsv_bytes[idx * 3 + 2];
+                let not_white = !(s_val < 28 && v_val > 235);
+                mask_bytes[idx] = if dist2 <= r_outer2 && dist2 >= r_arrow2 && not_white {
+                    255
+                } else {
+                    0
+                };
+            }
+        }
+
+        Ok(ExtractedMinimap {
+            crop_gray,
+            mask_u8,
+            center: (cx, cy),
+            r_in,
+            r,
+            mode,
+            has_cyan_arrow,
+        })
+    }
+
+    pub fn extract_minimap_and_mask(
+        img_bgr: &Mat,
+        full_size: Option<(i32, i32)>,
+    ) -> Result<(Mat, Mat, (i32, i32), i32, i32, String), String> {
+        let ex = Self::extract_minimap(img_bgr, full_size)?;
+        Ok((ex.crop_gray, ex.mask_u8, ex.center, ex.r_in, ex.r, ex.mode))
+    }
+
+    fn fit_similarity_pair(
+        q0: [f32; 2],
+        q1: [f32; 2],
+        m0: [f32; 2],
+        m1: [f32; 2],
+        scale_min: f64,
+        scale_max: f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let dqx = (q1[0] - q0[0]) as f64;
+        let dqy = (q1[1] - q0[1]) as f64;
+        let denom = dqx * dqx + dqy * dqy;
+        if denom < 4.0 {
+            return None;
+        }
+        let dmx = (m1[0] - m0[0]) as f64;
+        let dmy = (m1[1] - m0[1]) as f64;
+        let a = (dqx * dmx + dqy * dmy) / denom;
+        let b = (dqx * dmy - dqy * dmx) / denom;
+        let scale = a.hypot(b);
+        let angle_deg = b.atan2(a).to_degrees();
+        if angle_deg.abs() >= 8.0 || !(scale_min..=scale_max).contains(&scale) {
+            return None;
+        }
+        let tx = m0[0] as f64 - (a * q0[0] as f64 - b * q0[1] as f64);
+        let ty = m0[1] as f64 - (b * q0[0] as f64 + a * q0[1] as f64);
+        Some((a, b, tx, ty))
+    }
+
+    fn fit_affine_candidate(
+        sub_q: &[[f32; 2]],
+        sub_m: &[[f32; 2]],
+        rf: f64,
+        reproj_thr: f64,
+        scale_min: f64,
+        scale_max: f64,
+    ) -> Option<(usize, f64, f64, f64, f64, f64)> {
+        let n = sub_q.len();
+        if n < 4 || n != sub_m.len() {
+            return None;
+        }
+        let thr2 = reproj_thr * reproj_thr;
+        let mut best_cnt = 0usize;
+        let mut best_err_sum = f64::INFINITY;
+        let mut best_model: Option<(f64, f64, f64, f64)> = None;
+
+        let mut eval_model = |a: f64, b: f64, tx: f64, ty: f64| {
+            let mut cnt = 0usize;
+            let mut err_sum = 0.0f64;
+            for k in 0..n {
+                let qx = sub_q[k][0] as f64;
+                let qy = sub_q[k][1] as f64;
+                let px = a * qx - b * qy + tx;
+                let py = b * qx + a * qy + ty;
+                let dx = px - sub_m[k][0] as f64;
+                let dy = py - sub_m[k][1] as f64;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= thr2 {
+                    cnt += 1;
+                    err_sum += d2.sqrt();
+                }
+            }
+            if cnt >= 4 && (cnt > best_cnt || (cnt == best_cnt && err_sum < best_err_sum)) {
+                best_cnt = cnt;
+                best_err_sum = err_sum;
+                best_model = Some((a, b, tx, ty));
+            }
+        };
+
+        if n <= 28 {
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if let Some((a, b, tx, ty)) = Self::fit_similarity_pair(
+                        sub_q[i],
+                        sub_q[j],
+                        sub_m[i],
+                        sub_m[j],
+                        scale_min,
+                        scale_max,
+                    ) {
+                        eval_model(a, b, tx, ty);
+                    }
+                }
+            }
+        } else {
+            let mut rng: u64 = 0x9E3779B97F4A7C15 ^ (n as u64);
+            for _ in 0..450 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let i = ((rng >> 32) as usize) % n;
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = ((rng >> 32) as usize) % n;
+                if i == j {
+                    continue;
+                }
+                if let Some((a, b, tx, ty)) = Self::fit_similarity_pair(
+                    sub_q[i],
+                    sub_q[j],
+                    sub_m[i],
+                    sub_m[j],
+                    scale_min,
+                    scale_max,
+                ) {
+                    eval_model(a, b, tx, ty);
+                }
+            }
+        }
+
+        let (a0, b0, tx0, ty0) = best_model?;
+
+        // Refit closed-form 2D similarity on consensus inliers
+        let mut inlier_idx = Vec::with_capacity(best_cnt);
+        let mut qmx = 0.0f64;
+        let mut qmy = 0.0f64;
+        let mut mmx = 0.0f64;
+        let mut mmy = 0.0f64;
+        for k in 0..n {
+            let qx = sub_q[k][0] as f64;
+            let qy = sub_q[k][1] as f64;
+            let px = a0 * qx - b0 * qy + tx0;
+            let py = b0 * qx + a0 * qy + ty0;
+            let dx = px - sub_m[k][0] as f64;
+            let dy = py - sub_m[k][1] as f64;
+            if dx * dx + dy * dy <= thr2 {
+                inlier_idx.push(k);
+                qmx += qx;
+                qmy += qy;
+                mmx += sub_m[k][0] as f64;
+                mmy += sub_m[k][1] as f64;
+            }
+        }
+        let nin = inlier_idx.len();
+        if nin < 4 {
+            return None;
+        }
+        let inv = 1.0 / nin as f64;
+        qmx *= inv;
+        qmy *= inv;
+        mmx *= inv;
+        mmy *= inv;
+
+        let mut denom = 0.0f64;
+        let mut num_a = 0.0f64;
+        let mut num_b = 0.0f64;
+        for &k in &inlier_idx {
+            let dqx = sub_q[k][0] as f64 - qmx;
+            let dqy = sub_q[k][1] as f64 - qmy;
+            let dmx = sub_m[k][0] as f64 - mmx;
+            let dmy = sub_m[k][1] as f64 - mmy;
+            denom += dqx * dqx + dqy * dqy;
+            num_a += dqx * dmx + dqy * dmy;
+            num_b += dqx * dmy - dqy * dmx;
+        }
+        if denom < 1e-6 {
+            return None;
+        }
+        let a = num_a / denom;
+        let b = num_b / denom;
+        let tx = mmx - (a * qmx - b * qmy);
+        let ty = mmy - (b * qmx + a * qmy);
+
+        let scale_z1 = a.hypot(b);
+        let angle_deg = b.atan2(a).to_degrees();
+        if angle_deg.abs() >= 8.0 || !(scale_min..=scale_max).contains(&scale_z1) {
+            return None;
+        }
+
+        let mut err_sum = 0.0f64;
+        for &k in &inlier_idx {
+            let qx = sub_q[k][0] as f64;
+            let qy = sub_q[k][1] as f64;
+            let px = a * qx - b * qy + tx;
+            let py = b * qx + a * qy + ty;
+            let dx = px - sub_m[k][0] as f64;
+            let dy = py - sub_m[k][1] as f64;
+            err_sum += (dx * dx + dy * dy).sqrt();
+        }
+        let err = err_sum * inv;
+        let cx_z1 = a * rf - b * rf + tx;
+        let cy_z1 = b * rf + a * rf + ty;
+        Some((nin, -err, cx_z1, cy_z1, scale_z1, angle_deg))
+    }
+
+    fn build_result(
+        &self,
+        fit: (usize, f64, f64, f64, f64, f64),
+        n_cand: usize,
+        stage: &str,
+        cx: i32,
+        cy: i32,
+        r_in: i32,
+        r: i32,
+        mode: String,
+        timings: LocateTimings,
+        elapsed_ms: f64,
+    ) -> LocateResult {
+        let (nin, neg_err, x_z1, y_z1, scale_z1, angle_deg) = fit;
+        let scale_z0 = scale_z1 * self.z1_to_z0;
+        LocateResult {
+            x_z1,
+            y_z1,
+            x_z0: x_z1 * self.z1_to_z0,
+            y_z0: y_z1 * self.z1_to_z0,
+            scale_z1,
+            scale_z0,
+            angle_deg,
+            inliers: nin,
+            total_candidates: n_cand,
+            reproj_err: -neg_err,
+            minimap_center: (cx, cy),
+            minimap_radius: r_in,
+            footprint_radius_z0: r as f64 * scale_z0,
+            crop_mode: mode,
+            stage: stage.to_string(),
+            elapsed_ms,
+            timings,
+        }
+    }
+
+    fn scan_template_peak(
+        res: &Mat,
+        excl_rad: i32,
+    ) -> Result<Option<(f64, f64, f64, f64, i32, i32)>, String> {
+        let rows = res.rows();
+        let cols = res.cols();
+        if rows <= 0 || cols <= 0 {
+            return Ok(None);
+        }
+        let mut sanitized = vec![-1.0f64; (rows * cols) as usize];
+        let mut best_val = f64::NEG_INFINITY;
+        let mut best_x = 0i32;
+        let mut best_y = 0i32;
+
+        for y in 0..rows {
+            let row_off = (y * cols) as usize;
+            for x in 0..cols {
+                let v = *res.at_2d::<f32>(y, x).map_err(|e| format!("res at_2d: {e}"))? as f64;
+                let sv = if v.is_finite() && (-1.001..=1.001).contains(&v) {
+                    v
+                } else {
+                    -1.0
+                };
+                sanitized[row_off + x as usize] = sv;
+                if sv > best_val {
+                    best_val = sv;
+                    best_x = x;
+                    best_y = y;
+                }
+            }
+        }
+
+        if !best_val.is_finite() || best_val <= -0.999 {
+            return Ok(None);
+        }
+
+        let mut second_val = -1.0f64;
+        for y in 0..rows {
+            let row_off = (y * cols) as usize;
+            let in_y = (y - best_y).abs() <= excl_rad;
+            for x in 0..cols {
+                if in_y && (x - best_x).abs() <= excl_rad {
+                    continue;
+                }
+                let sv = sanitized[row_off + x as usize];
+                if sv > second_val {
+                    second_val = sv;
+                }
+            }
+        }
+
+        let mut sub_x = best_x as f64;
+        if best_x > 0 && best_x + 1 < cols {
+            let idx = (best_y * cols + best_x) as usize;
+            let l = sanitized[idx - 1];
+            let c = sanitized[idx];
+            let r = sanitized[idx + 1];
+            let denom = l - 2.0 * c + r;
+            if denom.abs() > 1e-6 && denom < 0.0 {
+                sub_x += (0.5 * (l - r) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        let mut sub_y = best_y as f64;
+        if best_y > 0 && best_y + 1 < rows {
+            let idx = (best_y * cols + best_x) as usize;
+            let u = sanitized[idx - cols as usize];
+            let c = sanitized[idx];
+            let d = sanitized[idx + cols as usize];
+            let denom = u - 2.0 * c + d;
+            if denom.abs() > 1e-6 && denom < 0.0 {
+                sub_y += (0.5 * (u - d) / denom).clamp(-0.5, 0.5);
+            }
+        }
+
+        Ok(Some((best_val, second_val, sub_x, sub_y, best_x, best_y)))
+    }
+
+    fn verify_template_score(
+        &self,
+        crop_gray: &Mat,
+        mask_u8: &Mat,
+        x_z1: f64,
+        y_z1: f64,
+        scale_z1: f64,
+    ) -> Result<f64, String> {
+        if !(0.15..=2.5).contains(&scale_z1) {
+            return Ok(-1.0);
+        }
+        let nw = ((crop_gray.cols() as f64 * scale_z1).round() as i32).max(16);
+        let nh = ((crop_gray.rows() as f64 * scale_z1).round() as i32).max(16);
+        let mut tq = Mat::default();
+        imgproc::resize(
+            crop_gray,
+            &mut tq,
+            Size::new(nw, nh),
+            0.0,
+            0.0,
+            imgproc::INTER_AREA,
+        )
+        .map_err(|e| format!("verify resize q: {e}"))?;
+        let mut tm = Mat::default();
+        imgproc::resize(
+            mask_u8,
+            &mut tm,
+            Size::new(nw, nh),
+            0.0,
+            0.0,
+            imgproc::INTER_NEAREST,
+        )
+        .map_err(|e| format!("verify resize m: {e}"))?;
+
+        let cx1 = x_z1.round() as isize;
+        let cy1 = y_z1.round() as isize;
+        let rad = 6isize;
+        let x0 = (cx1 - (nw as isize) / 2 - rad).max(0) as usize;
+        let y0 = (cy1 - (nh as isize) / 2 - rad).max(0) as usize;
+        let x1 = (cx1 + (nw as isize) / 2 + rad).min(self.map_w as isize).max(0) as usize;
+        let y1 = (cy1 + (nh as isize) / 2 + rad).min(self.map_h as isize).max(0) as usize;
+        if x1.saturating_sub(x0) < nw as usize || y1.saturating_sub(y0) < nh as usize {
+            return Ok(-1.0);
+        }
+        let patch = self.read_map_patch(x0, y0, x1, y1)?;
+        let mut res = Mat::default();
+        imgproc::match_template(&patch, &tq, &mut res, imgproc::TM_CCOEFF_NORMED, &tm)
+            .map_err(|e| format!("verify match_template: {e}"))?;
+        Ok(Self::scan_template_peak(&res, 4)?.map(|p| p.0).unwrap_or(-1.0))
+    }
+
+    pub fn locate_global(
+        &mut self,
+        img_bgr: &Mat,
+        checks: i32,
+        full_size: Option<(i32, i32)>,
+    ) -> Result<Option<LocateResult>, String> {
+        let t0 = Instant::now();
+        let ex = Self::extract_minimap(img_bgr, full_size)?;
+        let prep_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(mut res) = self.locate_global_extracted(&ex, checks)? {
+            res.timings.preprocess_ms += prep_ms;
+            res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Some(res));
+        }
+        Ok(None)
+    }
+
+    pub fn locate_global_extracted(
+        &mut self,
+        ex: &ExtractedMinimap,
+        checks: i32,
+    ) -> Result<Option<LocateResult>, String> {
+        if let Some(res) = self.locate_global_pass(ex, 1.0, checks, "")? {
+            return Ok(Some(res));
+        }
+        self.locate_global_pass(ex, 0.45, checks, "_city")
+    }
+
+    fn locate_global_pass(
+        &mut self,
+        ex: &ExtractedMinimap,
+        crop_scale_in: f64,
+        checks: i32,
+        stage_suffix: &str,
+    ) -> Result<Option<LocateResult>, String> {
+        let t0 = Instant::now();
+        let (q_gray, q_mask) = if crop_scale_in < 0.99 {
+            let nw = ((ex.crop_gray.cols() as f64 * crop_scale_in).round() as i32).max(24);
+            let nh = ((ex.crop_gray.rows() as f64 * crop_scale_in).round() as i32).max(24);
+            let mut cg = Mat::default();
+            imgproc::resize(
+                &ex.crop_gray,
+                &mut cg,
+                Size::new(nw, nh),
+                0.0,
+                0.0,
+                imgproc::INTER_AREA,
+            )
+            .map_err(|e| format!("global resize q: {e}"))?;
+            let mut mk = Mat::default();
+            imgproc::resize(
+                &ex.mask_u8,
+                &mut mk,
+                Size::new(nw, nh),
+                0.0,
+                0.0,
+                imgproc::INTER_NEAREST,
+            )
+            .map_err(|e| format!("global resize m: {e}"))?;
+            (cg, mk)
+        } else {
+            (
+                ex.crop_gray
+                    .try_clone()
+                    .map_err(|e| format!("clone gray: {e}"))?,
+                ex.mask_u8
+                    .try_clone()
+                    .map_err(|e| format!("clone mask: {e}"))?,
+            )
+        };
+        let rf = q_gray.cols() as f64 * 0.5;
+        let scale_min_fit = 0.20 / crop_scale_in;
+        let scale_max_fit = 2.50 / crop_scale_in;
+        let t1 = Instant::now();
+
+        let mut kp_q = Vector::<KeyPoint>::new();
+        let mut des_q = Mat::default();
+        self.sift
+            .detect_and_compute(&q_gray, &q_mask, &mut kp_q, &mut des_q, false)
+            .map_err(|e| format!("SIFT detectAndCompute: {e}"))?;
+        let t2 = Instant::now();
+
+        if des_q.empty() || kp_q.len() < 4 {
+            return Ok(None);
+        }
+        if des_q.typ() != CV_32F {
+            let mut tmp = Mat::default();
+            des_q
+                .convert_to(&mut tmp, CV_32F, 1.0, 0.0)
+                .map_err(|e| format!("convert_to f32: {e}"))?;
+            des_q = tmp;
+        }
+
+        let nq = kp_q.len();
+        let mut indices = Mat::default();
+        let mut dists = Mat::default();
+        let search_params = flann::SearchParams::new(checks, 0.0, true, false)
+            .map_err(|e| format!("SearchParams error: {e}"))?;
+        self.flann
+            .knn_search(&des_q, &mut indices, &mut dists, 3, &search_params)
+            .map_err(|e| format!("FLANN knn_search error: {e}"))?;
+        let t3 = Instant::now();
+
+        let mut q_pts: Vec<[f32; 2]> = Vec::new();
+        let mut m_pts: Vec<[f32; 2]> = Vec::new();
+        let mut pred_centers: Vec<[f32; 2]> = Vec::new();
+
+        for i in 0..nq {
+            let kp = kp_q.get(i).map_err(|e| format!("kp get: {e}"))?;
+            let qx = kp.pt().x;
+            let qy = kp.pt().y;
+            let q_angle = kp.angle();
+            let q_size = kp.size().max(1e-3);
+
+            let row = i as i32;
+            let d0 = *dists.at_2d::<f32>(row, 0).unwrap_or(&1e9);
+            let d1 = *dists.at_2d::<f32>(row, 1).unwrap_or(&1e9);
+            let d2 = *dists.at_2d::<f32>(row, 2).unwrap_or(&1e9);
+
+            for (k, ratio_thr, d_cur, d_next) in [
+                (0i32, 0.84f32 * 0.84f32, d0, d1),
+                (1i32, 0.88f32 * 0.88f32, d1, d2),
+            ] {
+                if d_cur >= ratio_thr * d_next {
+                    continue;
+                }
+                let mi_raw = *indices.at_2d::<i32>(row, k).unwrap_or(&-1);
+                if mi_raw < 0 || (mi_raw as usize) >= self.pts.len() {
+                    continue;
+                }
+                let mi = mi_raw as usize;
+                let da = ((self.angles[mi] - q_angle + 180.0).rem_euclid(360.0) - 180.0).abs();
+                let sc = self.sizes[mi] / q_size;
+                let eff_sc = sc * crop_scale_in as f32;
+                if da >= 22.0 || !(0.20..=2.5).contains(&eff_sc) {
+                    continue;
+                }
+                let mpt = self.pts[mi];
+                let sc_vote = if (0.55..=1.35).contains(&eff_sc) {
+                    0.833 / crop_scale_in as f32
+                } else if (0.20..=0.38).contains(&eff_sc) {
+                    0.278 / crop_scale_in as f32
+                } else {
+                    sc
+                };
+                let px = mpt[0] - sc_vote * (qx - rf as f32);
+                let py = mpt[1] - sc_vote * (qy - rf as f32);
+                q_pts.push([qx, qy]);
+                m_pts.push(mpt);
+                pred_centers.push([px, py]);
+            }
+        }
+
+        if pred_centers.is_empty() {
+            return Ok(None);
+        }
+
+        // 2D spatial grid voting across 2 half-cell shifts
+        let cell_size = 64.0f32;
+        let mut cluster_candidates: Vec<(usize, f32, f32)> = Vec::new();
+        for shift in [0.0f32, cell_size * 0.5] {
+            let mut bins: HashMap<(i32, i32), (usize, f64, f64)> = HashMap::new();
+            for &[px, py] in &pred_centers {
+                let gx = ((px + shift) / cell_size).floor() as i32;
+                let gy = ((py + shift) / cell_size).floor() as i32;
+                let entry = bins.entry((gx, gy)).or_insert((0, 0.0, 0.0));
+                entry.0 += 1;
+                entry.1 += px as f64;
+                entry.2 += py as f64;
+            }
+            let mut sorted: Vec<(usize, f32, f32)> = bins
+                .into_values()
+                .filter(|(cnt, _, _)| *cnt >= 2)
+                .map(|(cnt, sx, sy)| (cnt, (sx / cnt as f64) as f32, (sy / cnt as f64) as f32))
+                .collect();
+            sorted.sort_by(|a, b| b.0.cmp(&a.0));
+            sorted.truncate(6);
+            cluster_candidates.extend(sorted);
+        }
+        cluster_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut dedup_centers: Vec<(usize, f32, f32)> = Vec::new();
+        for (cnt, mx, my) in cluster_candidates {
+            if dedup_centers
+                .iter()
+                .all(|&(_, dx, dy)| (mx - dx).powi(2) + (my - dy).powi(2) > 100.0 * 100.0)
+            {
+                dedup_centers.push((cnt, mx, my));
+                if dedup_centers.len() >= 6 {
+                    break;
+                }
+            }
+        }
+
+        let mut best_score: Option<(usize, f64)> = None;
+        let mut best_result: Option<((usize, f64, f64, f64, f64, f64), usize, String)> = None;
+
+        let is_better = |score: (usize, f64), cur: Option<(usize, f64)>| -> bool {
+            match cur {
+                None => true,
+                Some(c) => score.0 > c.0 || (score.0 == c.0 && score.1 > c.1),
+            }
+        };
+
+        // Stage 1: direct RANSAC on FLANN matches
+        for &(_, cx_cand, cy_cand) in &dedup_centers {
+            let mut sub_q = Vec::new();
+            let mut sub_m = Vec::new();
+            for i in 0..pred_centers.len() {
+                let d_pred2 =
+                    (pred_centers[i][0] - cx_cand).powi(2) + (pred_centers[i][1] - cy_cand).powi(2);
+                let d_map2 = (m_pts[i][0] - cx_cand).powi(2) + (m_pts[i][1] - cy_cand).powi(2);
+                if d_pred2 <= 160.0 * 160.0 || d_map2 <= 260.0 * 260.0 {
+                    sub_q.push(q_pts[i]);
+                    sub_m.push(m_pts[i]);
+                }
+            }
+            let n_cand = sub_q.len();
+            if n_cand < 4 {
+                continue;
+            }
+            if let Some(fit) = Self::fit_affine_candidate(
+                &sub_q,
+                &sub_m,
+                rf,
+                5.0,
+                scale_min_fit,
+                scale_max_fit,
+            ) {
+                let eff_scale_z1 = fit.4 * crop_scale_in;
+                if fit.0 >= 6 {
+                    let ok = if fit.0 >= 8 {
+                        true
+                    } else {
+                        self.verify_template_score(
+                            &ex.crop_gray,
+                            &ex.mask_u8,
+                            fit.2,
+                            fit.3,
+                            eff_scale_z1,
+                        )? >= 0.55
+                    };
+                    if ok {
+                        let score = (fit.0, fit.1);
+                        if is_better(score, best_score) {
+                            best_score = Some(score);
+                            let fixed_fit = (fit.0, fit.1, fit.2, fit.3, eff_scale_z1, fit.5);
+                            best_result =
+                                Some((fixed_fit, n_cand, format!("stage1_flann{stage_suffix}")));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: dense local SIFT verification on mmap patch
+        if best_result.is_none() && !dedup_centers.is_empty() {
+            for &(_, cx1, cy1) in dedup_centers.iter().take(6) {
+                let cx_i = cx1.round() as isize;
+                let cy_i = cy1.round() as isize;
+                let x0 = (cx_i - 180).max(0) as usize;
+                let y0 = (cy_i - 180).max(0) as usize;
+                let x1 = (cx_i + 180).min(self.map_w as isize).max(0) as usize;
+                let y1 = (cy_i + 180).min(self.map_h as isize).max(0) as usize;
+                if x1.saturating_sub(x0) < 32 || y1.saturating_sub(y0) < 32 {
+                    continue;
+                }
+                let patch = self.read_map_patch(x0, y0, x1, y1)?;
+                let mut kp_p = Vector::<KeyPoint>::new();
+                let mut des_p = Mat::default();
+                let no_mask = Mat::default();
+                self.sift_local
+                    .detect_and_compute(&patch, &no_mask, &mut kp_p, &mut des_p, false)
+                    .map_err(|e| format!("SIFT local: {e}"))?;
+                if des_p.empty() || kp_p.len() < 4 {
+                    continue;
+                }
+
+                let mut matches = Vector::<Vector<core::DMatch>>::new();
+                opencv::prelude::DescriptorMatcherTrait::clear(&mut self.bf)
+                    .map_err(|e| format!("BFMatcher clear: {e}"))?;
+                self.bf.add(&des_p).map_err(|e| format!("BFMatcher add: {e}"))?;
+                self.bf
+                    .knn_match_def(&des_q, &mut matches, 2)
+                    .map_err(|e| format!("BFMatcher knn_match: {e}"))?;
+
+                let mut sub_q = Vec::new();
+                let mut sub_m = Vec::new();
+                for pair in matches.iter() {
+                    if pair.len() < 2 {
+                        continue;
+                    }
+                    let m = pair.get(0).map_err(|e| format!("dmatch0: {e}"))?;
+                    let n = pair.get(1).map_err(|e| format!("dmatch1: {e}"))?;
+                    if m.distance < 0.80 * n.distance {
+                        let kq = kp_q.get(m.query_idx as usize).map_err(|e| format!("kq: {e}"))?;
+                        let kp = kp_p.get(m.train_idx as usize).map_err(|e| format!("kp: {e}"))?;
+                        let da =
+                            ((kp.angle() - kq.angle() + 180.0).rem_euclid(360.0) - 180.0).abs();
+                        if da < 22.0 {
+                            sub_q.push([kq.pt().x, kq.pt().y]);
+                            sub_m.push([kp.pt().x + x0 as f32, kp.pt().y + y0 as f32]);
+                        }
+                    }
+                }
+                let n_good = sub_q.len();
+                if n_good < 4 {
+                    continue;
+                }
+                if let Some(fit) = Self::fit_affine_candidate(
+                    &sub_q,
+                    &sub_m,
+                    rf,
+                    4.0,
+                    scale_min_fit,
+                    scale_max_fit,
+                ) {
+                    let eff_scale_z1 = fit.4 * crop_scale_in;
+                    if fit.0 >= 5 {
+                        let ok = if eff_scale_z1 >= 0.45 && crop_scale_in >= 0.99 {
+                            true
+                        } else {
+                            self.verify_template_score(
+                                &ex.crop_gray,
+                                &ex.mask_u8,
+                                fit.2,
+                                fit.3,
+                                eff_scale_z1,
+                            )? >= 0.55
+                        };
+                        if ok {
+                            let score = (fit.0, fit.1);
+                            if is_better(score, best_score) {
+                                best_score = Some(score);
+                                let fixed_fit =
+                                    (fit.0, fit.1, fit.2, fit.3, eff_scale_z1, fit.5);
+                                best_result = Some((
+                                    fixed_fit,
+                                    n_good,
+                                    format!("stage2_local_sift{stage_suffix}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let t4 = Instant::now();
+        let Some((fit, n_cand, stage)) = best_result else {
+            return Ok(None);
+        };
+
+        let timings = LocateTimings {
+            preprocess_ms: (t1 - t0).as_secs_f64() * 1000.0,
+            sift_ms: (t2 - t1).as_secs_f64() * 1000.0,
+            flann_ms: (t3 - t2).as_secs_f64() * 1000.0,
+            voting_ransac_ms: (t4 - t3).as_secs_f64() * 1000.0,
+        };
+        Ok(Some(self.build_result(
+            fit,
+            n_cand,
+            &stage,
+            ex.center.0,
+            ex.center.1,
+            ex.r_in,
+            ex.r,
+            ex.mode.clone(),
+            timings,
+            (t4 - t0).as_secs_f64() * 1000.0,
+        )))
+    }
+
+    pub fn locate_local_sift(
+        &mut self,
+        img_bgr: &Mat,
+        prev_z0_xy: (f64, f64),
+        search_radius_z1: isize,
+        full_size: Option<(i32, i32)>,
+    ) -> Result<Option<LocateResult>, String> {
+        let t0 = Instant::now();
+        let ex = Self::extract_minimap(img_bgr, full_size)?;
+        let prep_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(mut res) = self.locate_local_sift_on_crop(&ex, prev_z0_xy, search_radius_z1)? {
+            res.timings.preprocess_ms += prep_ms;
+            res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Some(res));
+        }
+        Ok(None)
+    }
+
+    pub fn locate_local_sift_on_crop(
+        &mut self,
+        ex: &ExtractedMinimap,
+        prev_z0_xy: (f64, f64),
+        search_radius_z1: isize,
+    ) -> Result<Option<LocateResult>, String> {
+        let t0 = Instant::now();
+
+        let mut kp_q = Vector::<KeyPoint>::new();
+        let mut des_q = Mat::default();
+        self.sift
+            .detect_and_compute(&ex.crop_gray, &ex.mask_u8, &mut kp_q, &mut des_q, false)
+            .map_err(|e| format!("SIFT detectAndCompute: {e}"))?;
+        let t2 = Instant::now();
+        if des_q.empty() || kp_q.len() < 4 {
+            return Ok(None);
+        }
+
+        let cx1 = (prev_z0_xy.0 / self.z1_to_z0).round() as isize;
+        let cy1 = (prev_z0_xy.1 / self.z1_to_z0).round() as isize;
+        let x0 = (cx1 - search_radius_z1).max(0) as usize;
+        let y0 = (cy1 - search_radius_z1).max(0) as usize;
+        let x1 = (cx1 + search_radius_z1).min(self.map_w as isize).max(0) as usize;
+        let y1 = (cy1 + search_radius_z1).min(self.map_h as isize).max(0) as usize;
+        if x1.saturating_sub(x0) < 32 || y1.saturating_sub(y0) < 32 {
+            return Ok(None);
+        }
+
+        let patch = self.read_map_patch(x0, y0, x1, y1)?;
+        let mut kp_p = Vector::<KeyPoint>::new();
+        let mut des_p = Mat::default();
+        let no_mask = Mat::default();
+        self.sift_local
+            .detect_and_compute(&patch, &no_mask, &mut kp_p, &mut des_p, false)
+            .map_err(|e| format!("SIFT local: {e}"))?;
+        if des_p.empty() || kp_p.len() < 4 {
+            return Ok(None);
+        }
+
+        let mut matches = Vector::<Vector<core::DMatch>>::new();
+        opencv::prelude::DescriptorMatcherTrait::clear(&mut self.bf)
+            .map_err(|e| format!("BFMatcher clear: {e}"))?;
+        self.bf.add(&des_p).map_err(|e| format!("BFMatcher add: {e}"))?;
+        self.bf
+            .knn_match_def(&des_q, &mut matches, 2)
+            .map_err(|e| format!("BFMatcher knn_match: {e}"))?;
+
+        let mut sub_q = Vec::new();
+        let mut sub_m = Vec::new();
+        for pair in matches.iter() {
+            if pair.len() < 2 {
+                continue;
+            }
+            let m = pair.get(0).map_err(|e| format!("dmatch0: {e}"))?;
+            let n = pair.get(1).map_err(|e| format!("dmatch1: {e}"))?;
+            if m.distance < 0.80 * n.distance {
+                let kq = kp_q.get(m.query_idx as usize).map_err(|e| format!("kq: {e}"))?;
+                let kp = kp_p.get(m.train_idx as usize).map_err(|e| format!("kp: {e}"))?;
+                let da = ((kp.angle() - kq.angle() + 180.0).rem_euclid(360.0) - 180.0).abs();
+                if da < 22.0 {
+                    sub_q.push([kq.pt().x, kq.pt().y]);
+                    sub_m.push([kp.pt().x + x0 as f32, kp.pt().y + y0 as f32]);
+                }
+            }
+        }
+        let n_good = sub_q.len();
+        if n_good < 4 {
+            return Ok(None);
+        }
+        let rf = ex.crop_gray.cols() as f64 * 0.5;
+        let fit = Self::fit_affine_candidate(&sub_q, &sub_m, rf, 4.0, 0.20, 2.50);
+        let t3 = Instant::now();
+        let Some(fit) = fit else {
+            return Ok(None);
+        };
+        if fit.0 < 5 {
+            return Ok(None);
+        }
+
+        let timings = LocateTimings {
+            preprocess_ms: 0.0,
+            sift_ms: (t2 - t0).as_secs_f64() * 1000.0,
+            flann_ms: 0.0,
+            voting_ransac_ms: (t3 - t2).as_secs_f64() * 1000.0,
+        };
+        Ok(Some(self.build_result(
+            fit,
+            n_good,
+            "local_sift",
+            ex.center.0,
+            ex.center.1,
+            ex.r_in,
+            ex.r,
+            ex.mode.clone(),
+            timings,
+            (t3 - t0).as_secs_f64() * 1000.0,
+        )))
+    }
+
+    pub fn locate_local_template(
+        &self,
+        img_bgr: &Mat,
+        pred_z0_xy: (f64, f64),
+        scales_z1: &[f64],
+        search_radius_z1: isize,
+        min_score: f64,
+        full_size: Option<(i32, i32)>,
+    ) -> Result<Option<(LocateResult, f64)>, String> {
+        let t0 = Instant::now();
+        let ex = Self::extract_minimap(img_bgr, full_size)?;
+        let prep_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some((mut res, score)) = self.locate_local_template_on_crop(
+            &ex,
+            pred_z0_xy,
+            scales_z1,
+            search_radius_z1,
+            min_score,
+        )? {
+            res.timings.preprocess_ms += prep_ms;
+            res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Some((res, score)));
+        }
+        Ok(None)
+    }
+
+    pub fn locate_local_template_on_crop(
+        &self,
+        ex: &ExtractedMinimap,
+        pred_z0_xy: (f64, f64),
+        scales_z1: &[f64],
+        search_radius_z1: isize,
+        min_score: f64,
+    ) -> Result<Option<(LocateResult, f64)>, String> {
+        let t0 = Instant::now();
+        let pred_x1 = (pred_z0_xy.0 / self.z1_to_z0).round() as isize;
+        let pred_y1 = (pred_z0_xy.1 / self.z1_to_z0).round() as isize;
+
+        let mut best: Option<(f64, f64, f64, f64, f64)> = None;
+        for &sc in scales_z1 {
+            if !(0.20..=1.60).contains(&sc) {
+                continue;
+            }
+            let nw = ((ex.crop_gray.cols() as f64 * sc).round() as i32).max(16);
+            let nh = ((ex.crop_gray.rows() as f64 * sc).round() as i32).max(16);
+            let mut tq = Mat::default();
+            imgproc::resize(
+                &ex.crop_gray,
+                &mut tq,
+                Size::new(nw, nh),
+                0.0,
+                0.0,
+                imgproc::INTER_AREA,
+            )
+            .map_err(|e| format!("tpl resize q: {e}"))?;
+            let mut tm = Mat::default();
+            imgproc::resize(
+                &ex.mask_u8,
+                &mut tm,
+                Size::new(nw, nh),
+                0.0,
+                0.0,
+                imgproc::INTER_NEAREST,
+            )
+            .map_err(|e| format!("tpl resize m: {e}"))?;
+
+            let half_w = (nw as isize) / 2 + search_radius_z1;
+            let half_h = (nh as isize) / 2 + search_radius_z1;
+            let px0 = (pred_x1 - half_w).max(0) as usize;
+            let py0 = (pred_y1 - half_h).max(0) as usize;
+            let px1 = (pred_x1 + half_w).min(self.map_w as isize).max(0) as usize;
+            let py1 = (pred_y1 + half_h).min(self.map_h as isize).max(0) as usize;
+            if px1.saturating_sub(px0) < nw as usize || py1.saturating_sub(py0) < nh as usize {
+                continue;
+            }
+
+            let patch = self.read_map_patch(px0, py0, px1, py1)?;
+            let mut res = Mat::default();
+            imgproc::match_template(&patch, &tq, &mut res, imgproc::TM_CCOEFF_NORMED, &tm)
+                .map_err(|e| format!("local match_template: {e}"))?;
+
+            if let Some((bval, sval, sub_x, sub_y, _, _)) = Self::scan_template_peak(&res, 10)? {
+                let x_z1 = px0 as f64 + sub_x + nw as f64 * 0.5;
+                let y_z1 = py0 as f64 + sub_y + nh as f64 * 0.5;
+                let replace = match best {
+                    None => true,
+                    Some((cur, _, _, _, _)) => bval > cur,
+                };
+                if replace {
+                    best = Some((bval, sval, x_z1, y_z1, sc));
+                }
+                if bval >= 0.84 {
+                    break;
+                }
+            }
+        }
+
+        let Some((best_val, second_val, x_z1, y_z1, best_sc)) = best else {
+            return Ok(None);
+        };
+        let thr = if best_sc < 0.42 {
+            min_score.max(0.64)
+        } else {
+            min_score
+        };
+        if best_val < thr || (best_val < 0.75 && (best_val - second_val) < 0.07) {
+            return Ok(None);
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let scale_z0 = best_sc * self.z1_to_z0;
+        let stage = if best_sc < 0.42 {
+            "local_template_city"
+        } else {
+            "local_template"
+        };
+        let res = LocateResult {
+            x_z1,
+            y_z1,
+            x_z0: x_z1 * self.z1_to_z0,
+            y_z0: y_z1 * self.z1_to_z0,
+            scale_z1: best_sc,
+            scale_z0,
+            angle_deg: 0.0,
+            inliers: (best_val * 100.0).round() as usize,
+            total_candidates: 100,
+            reproj_err: (1.0 - best_val).max(0.0),
+            minimap_center: ex.center,
+            minimap_radius: ex.r_in,
+            footprint_radius_z0: ex.r as f64 * scale_z0,
+            crop_mode: ex.mode.clone(),
+            stage: stage.to_string(),
+            elapsed_ms,
+            timings: LocateTimings {
+                preprocess_ms: 0.0,
+                sift_ms: 0.0,
+                flann_ms: 0.0,
+                voting_ransac_ms: elapsed_ms,
+            },
+        };
+        Ok(Some((res, best_val)))
+    }
+
+    pub fn estimate_minimap_odometry(
+        prev_crop_gray: &Mat,
+        curr_crop_gray: &Mat,
+    ) -> Result<Option<(f64, f64, f64)>, String> {
+        let cols = prev_crop_gray.cols();
+        let rows = prev_crop_gray.rows();
+        if cols != curr_crop_gray.cols() || rows != curr_crop_gray.rows() || cols < 64 || rows < 64
+        {
+            return Ok(None);
+        }
+
+        let dw = ((cols as f64 * 0.5).round() as i32).max(32);
+        let dh = ((rows as f64 * 0.5).round() as i32).max(32);
+        let s_x = dw as f64 / cols as f64;
+        let s_y = dh as f64 / rows as f64;
+
+        let mut prev_small = Mat::default();
+        imgproc::resize(
+            prev_crop_gray,
+            &mut prev_small,
+            Size::new(dw, dh),
+            0.0,
+            0.0,
+            imgproc::INTER_AREA,
+        )
+        .map_err(|e| format!("odom resize prev: {e}"))?;
+        let mut curr_small = Mat::default();
+        imgproc::resize(
+            curr_crop_gray,
+            &mut curr_small,
+            Size::new(dw, dh),
+            0.0,
+            0.0,
+            imgproc::INTER_AREA,
+        )
+        .map_err(|e| format!("odom resize curr: {e}"))?;
+
+        let rc = dw.min(dh) / 2;
+        let margin = ((0.28 * rc as f64).round() as i32).max(8).min(rc / 2);
+        let tw = dw - 2 * margin;
+        let th = dh - 2 * margin;
+        if tw < 16 || th < 16 {
+            return Ok(None);
+        }
+
+        let tpl = Mat::roi(&curr_small, Rect::new(margin, margin, tw, th))
+            .map_err(|e| format!("odom tpl roi: {e}"))?;
+
+        let mut mask =
+            Mat::new_rows_cols_with_default(th, tw, CV_8UC1, Scalar::all(0.0))
+                .map_err(|e| format!("odom mask alloc: {e}"))?;
+        let r_in = 0.38 * rc as f64;
+        let r_out = (tw.min(th) as f64 * 0.5) - 1.0;
+        if r_out <= r_in {
+            return Ok(None);
+        }
+        let r_in2 = r_in * r_in;
+        let r_out2 = r_out * r_out;
+        let cx_m = tw as f64 * 0.5;
+        let cy_m = th as f64 * 0.5;
+        let mask_bytes = mask.data_bytes_mut().map_err(|e| format!("odom mask bytes: {e}"))?;
+        for y in 0..th as usize {
+            let dy = y as f64 - cy_m;
+            let dy2 = dy * dy;
+            for x in 0..tw as usize {
+                let dx = x as f64 - cx_m;
+                let d2 = dx * dx + dy2;
+                mask_bytes[y * tw as usize + x] = if d2 >= r_in2 && d2 <= r_out2 { 255 } else { 0 };
+            }
+        }
+
+        let mut res = Mat::default();
+        imgproc::match_template(&prev_small, &tpl, &mut res, imgproc::TM_CCOEFF_NORMED, &mask)
+            .map_err(|e| format!("odom match_template: {e}"))?;
+
+        let Some((best_val, _, sub_x, sub_y, mx, my)) = Self::scan_template_peak(&res, 4)? else {
+            return Ok(None);
+        };
+        if best_val < 0.55 {
+            return Ok(None);
+        }
+        if (mx == 0 || mx == res.cols() - 1 || my == 0 || my == res.rows() - 1) && best_val < 0.72
+        {
+            return Ok(None);
+        }
+
+        let move_x_px = (sub_x - margin as f64) / s_x;
+        let move_y_px = (sub_y - margin as f64) / s_y;
+        Ok(Some((move_x_px, move_y_px, best_val)))
+    }
+
+    pub fn track_frame(
+        &mut self,
+        img_bgr: &Mat,
+        session: &mut Option<TrackingSession>,
+        full_size: Option<(i32, i32)>,
+        checks: i32,
+    ) -> Result<Option<LocateResult>, String> {
+        let t0 = Instant::now();
+        let ex = Self::extract_minimap(img_bgr, full_size)?;
+        let prep_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if session.is_none() {
+            if let Some(mut res) = self.locate_global_extracted(&ex, checks)? {
+                res.timings.preprocess_ms += prep_ms;
+                res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                *session = Some(TrackingSession {
+                    last_z0: (res.x_z0, res.y_z0),
+                    last_scale_z1: res.scale_z1,
+                    last_crop_gray: ex.crop_gray.try_clone().ok(),
+                    last_anchor_ts: Instant::now(),
+                    odometry_streak: 0,
+                    lost_frames: 0,
+                });
+                return Ok(Some(res));
+            }
+            return Ok(None);
+        }
+
+        if let Some(sess) = session.as_mut() {
+            // Tier 1: Frame-to-frame visual odometry + fast local map snap
+            if ex.has_cyan_arrow {
+                let odom = if let Some(ref prev_crop) = sess.last_crop_gray {
+                    Self::estimate_minimap_odometry(prev_crop, &ex.crop_gray)?
+                } else {
+                    None
+                };
+                if let Some((mv_x, mv_y, odom_score)) = odom {
+                    let scale_z0 = sess.last_scale_z1 * self.z1_to_z0;
+                    let pred_z0 = (
+                        sess.last_z0.0 + mv_x * scale_z0,
+                        sess.last_z0.1 + mv_y * scale_z0,
+                    );
+                    let search_rad = if sess.odometry_streak >= 6 { 44 } else { 24 };
+                    let near_scales = [
+                        sess.last_scale_z1,
+                        sess.last_scale_z1 * 0.92,
+                        sess.last_scale_z1 * 1.08,
+                    ];
+
+                    let mut snap = self.locate_local_template_on_crop(
+                        &ex,
+                        pred_z0,
+                        &near_scales,
+                        search_rad,
+                        0.62,
+                    )?;
+                    if snap.is_none() && sess.odometry_streak % 3 == 0 {
+                        snap = self.locate_local_template_on_crop(
+                            &ex,
+                            pred_z0,
+                            &[0.278, 0.32, 0.45, 0.65, 0.833],
+                            44,
+                            0.64,
+                        )?;
+                    }
+
+                    if let Some((mut res, _)) = snap {
+                        res.timings.preprocess_ms += prep_ms;
+                        res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        sess.last_z0 = (res.x_z0, res.y_z0);
+                        sess.last_scale_z1 = res.scale_z1;
+                        sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                        sess.last_anchor_ts = Instant::now();
+                        sess.odometry_streak = 0;
+                        sess.lost_frames = 0;
+                        return Ok(Some(res));
+                    }
+
+                    if sess.odometry_streak > 0 && sess.odometry_streak % 12 == 0 {
+                        if let Some(mut res) = self.locate_local_sift_on_crop(&ex, pred_z0, 140)? {
+                            res.timings.preprocess_ms += prep_ms;
+                            res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            sess.last_z0 = (res.x_z0, res.y_z0);
+                            sess.last_scale_z1 = res.scale_z1;
+                            sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_anchor_ts = Instant::now();
+                            sess.odometry_streak = 0;
+                            sess.lost_frames = 0;
+                            return Ok(Some(res));
+                        }
+                    }
+
+                    // Pure Odometry Fallback
+                    sess.last_z0 = pred_z0;
+                    sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                    sess.odometry_streak = sess.odometry_streak.saturating_add(1);
+                    sess.lost_frames = 0;
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(Some(LocateResult {
+                        x_z1: pred_z0.0 / self.z1_to_z0,
+                        y_z1: pred_z0.1 / self.z1_to_z0,
+                        x_z0: pred_z0.0,
+                        y_z0: pred_z0.1,
+                        scale_z1: sess.last_scale_z1,
+                        scale_z0,
+                        angle_deg: 0.0,
+                        inliers: (odom_score * 100.0).round() as usize,
+                        total_candidates: 100,
+                        reproj_err: (1.0 - odom_score).max(0.0),
+                        minimap_center: ex.center,
+                        minimap_radius: ex.r_in,
+                        footprint_radius_z0: ex.r as f64 * scale_z0,
+                        crop_mode: ex.mode,
+                        stage: "odometry".to_string(),
+                        elapsed_ms,
+                        timings: LocateTimings {
+                            preprocess_ms: prep_ms,
+                            sift_ms: 0.0,
+                            flann_ms: 0.0,
+                            voting_ransac_ms: (elapsed_ms - prep_ms).max(0.0),
+                        },
+                    }));
+                }
+
+                // Tier 2: Wider local recovery on 1-frame jump / sudden zoom change
+                if sess.lost_frames < 3 {
+                    if let Some((mut res, _)) = self.locate_local_template_on_crop(
+                        &ex,
+                        sess.last_z0,
+                        &[sess.last_scale_z1, 0.278, 0.833, 0.45, 0.65],
+                        96,
+                        0.65,
+                    )? {
+                        res.timings.preprocess_ms += prep_ms;
+                        res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        sess.last_z0 = (res.x_z0, res.y_z0);
+                        sess.last_scale_z1 = res.scale_z1;
+                        sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                        sess.last_anchor_ts = Instant::now();
+                        sess.odometry_streak = 0;
+                        sess.lost_frames = 0;
+                        return Ok(Some(res));
+                    }
+                }
+            }
+
+            // Tier 3: Global re-localize (teleport / loading / post-menu)
+            if let Some(mut res) = self.locate_global_extracted(&ex, checks)? {
+                res.timings.preprocess_ms += prep_ms;
+                res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                sess.last_z0 = (res.x_z0, res.y_z0);
+                sess.last_scale_z1 = res.scale_z1;
+                sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                sess.last_anchor_ts = Instant::now();
+                sess.odometry_streak = 0;
+                sess.lost_frames = 0;
+                return Ok(Some(res));
+            }
+
+            if ex.has_cyan_arrow && sess.lost_frames < 2 {
+                if let Some(mut res) = self.locate_local_sift_on_crop(&ex, sess.last_z0, 180)? {
+                    res.timings.preprocess_ms += prep_ms;
+                    res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    sess.last_z0 = (res.x_z0, res.y_z0);
+                    sess.last_scale_z1 = res.scale_z1;
+                    sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                    sess.last_anchor_ts = Instant::now();
+                    sess.odometry_streak = 0;
+                    sess.lost_frames = 0;
+                    return Ok(Some(res));
+                }
+            }
+
+            sess.lost_frames = sess.lost_frames.saturating_add(1);
+            let should_reset =
+                sess.lost_frames > 40 && sess.last_anchor_ts.elapsed() > Duration::from_secs(8);
+            if should_reset {
+                *session = None;
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn locate_with_fallback(
+        &mut self,
+        img_bgr: &Mat,
+        prev_z0_xy: Option<(f64, f64)>,
+        full_size: Option<(i32, i32)>,
+        checks: i32,
+    ) -> Result<Option<LocateResult>, String> {
+        if let Some(res) = self.locate_global(img_bgr, checks, full_size)? {
+            return Ok(Some(res));
+        }
+        if let Some(prev) = prev_z0_xy {
+            return self.locate_local_sift(img_bgr, prev, 180, full_size);
+        }
+        Ok(None)
+    }
+}
+
+pub fn build_index_from_tiles<F: FnMut(String)>(
+    map_root: &Path,
+    out_dir: &Path,
+    mut progress_cb: F,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("Create dir error: {e}"))?;
+    progress_cb("Đang ghép các tile bản đồ (-4..0)...".to_string());
+
+    let mut canvas = vec![0u8; CANVAS_H * CANVAS_W];
+    let zoom_levels = [
+        ("-4", 1i32, 1i32, 2048i32, imgproc::INTER_LINEAR),
+        ("-3", 2, 2, 1024, imgproc::INTER_LINEAR),
+        ("-2", 4, 4, 512, imgproc::INTER_LINEAR),
+        ("-1", 8, 8, 256, imgproc::INTER_LINEAR),
+        ("0", 16, 16, 128, imgproc::INTER_AREA),
+    ];
+
+    for (zoom_dir, ox, oy, target_px, interp) in zoom_levels {
+        let folder = map_root.join(zoom_dir);
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        let mut loaded = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("webp") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((sx, sy)) = stem.split_once('_') else {
+                continue;
+            };
+            let (Ok(tx), Ok(ty)) = (sx.parse::<i32>(), sy.parse::<i32>()) else {
+                continue;
+            };
+            let px = (tx - ox) * target_px;
+            let py = (ty - oy) * target_px;
+            if px < 0 || py < 0 || px as usize >= CANVAS_W || py as usize >= CANVAS_H {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&p) else {
+                continue;
+            };
+            let buf = Vector::<u8>::from_slice(&bytes);
+            let Ok(mut img) = imgcodecs::imdecode(&buf, imgcodecs::IMREAD_GRAYSCALE) else {
+                continue;
+            };
+            if img.empty() {
+                continue;
+            }
+            let mut max_val = 0.0;
+            let _ = core::min_max_loc(&img, None, Some(&mut max_val), None, None, &core::no_array());
+            if max_val <= 5.0 {
+                continue;
+            }
+            if img.cols() != target_px || img.rows() != target_px {
+                let mut resized = Mat::default();
+                if imgproc::resize(&img, &mut resized, Size::new(target_px, target_px), 0.0, 0.0, interp).is_ok() {
+                    img = resized;
+                }
+            }
+            let x0 = px as usize;
+            let y0 = py as usize;
+            let cw = (CANVAS_W - x0).min(target_px as usize);
+            let ch = (CANVAS_H - y0).min(target_px as usize);
+            if let Ok(src_bytes) = img.data_bytes() {
+                let src_w = img.cols() as usize;
+                for r in 0..ch {
+                    let s0 = r * src_w;
+                    let d0 = (y0 + r) * CANVAS_W + x0;
+                    canvas[d0..d0 + cw].copy_from_slice(&src_bytes[s0..s0 + cw]);
+                }
+                loaded += 1;
+            }
+        }
+        progress_cb(format!("Đã ghép zoom {zoom_dir}: {loaded} tile"));
+    }
+
+    let npy_path = out_dir.join("map_z1_gray.npy");
+    write_npy_u8(&npy_path, CANVAS_H, CANVAS_W, &canvas)?;
+
+    progress_cb("Đang trích xuất đặc trưng SIFT...".to_string());
+    let mut sift = SIFT::create(2500, 3, 0.02, 10.0, 1.6, false)
+        .map_err(|e| format!("SIFT create: {e}"))?;
+
+    let stride = 768usize;
+    let pad = 128usize;
+    let mut pts_flat: Vec<f32> = Vec::new();
+    let mut sizes: Vec<f32> = Vec::new();
+    let mut angles: Vec<f32> = Vec::new();
+    let mut desc_flat: Vec<f32> = Vec::new();
+    let mut windows_processed = 0usize;
+
+    for y0 in (0..CANVAS_H).step_by(stride) {
+        let y1 = (y0 + stride).min(CANVAS_H);
+        for x0 in (0..CANVAS_W).step_by(stride) {
+            let x1 = (x0 + stride).min(CANVAS_W);
+            let mut non_zero = false;
+            'scan: for r in y0..y1 {
+                let row = &canvas[r * CANVAS_W + x0..r * CANVAS_W + x1];
+                if row.iter().any(|&v| v > 0) {
+                    non_zero = true;
+                    break 'scan;
+                }
+            }
+            if !non_zero {
+                continue;
+            }
+
+            let wx0 = x0.saturating_sub(pad);
+            let wy0 = y0.saturating_sub(pad);
+            let wx1 = (x1 + pad).min(CANVAS_W);
+            let wy1 = (y1 + pad).min(CANVAS_H);
+            let pw = wx1 - wx0;
+            let ph = wy1 - wy0;
+
+            let mut patch = Mat::new_rows_cols_with_default(ph as i32, pw as i32, CV_8UC1, Scalar::all(0.0))
+                .map_err(|e| format!("Patch alloc: {e}"))?;
+            {
+                let dst = patch.data_bytes_mut().map_err(|e| format!("Patch mut: {e}"))?;
+                for r in 0..ph {
+                    let s0 = (wy0 + r) * CANVAS_W + wx0;
+                    dst[r * pw..(r + 1) * pw].copy_from_slice(&canvas[s0..s0 + pw]);
+                }
+            }
+
+            let mut kps = Vector::<KeyPoint>::new();
+            let mut des = Mat::default();
+            sift.detect_and_compute(&patch, &Mat::default(), &mut kps, &mut des, false)
+                .map_err(|e| format!("SIFT grid: {e}"))?;
+            windows_processed += 1;
+            if des.empty() || kps.is_empty() {
+                continue;
+            }
+            if des.typ() != CV_32F {
+                let mut tmp = Mat::default();
+                let _ = des.convert_to(&mut tmp, CV_32F, 1.0, 0.0);
+                des = tmp;
+            }
+            let des_bytes = des.data_bytes().map_err(|e| format!("des bytes: {e}"))?;
+
+            let lx0 = (x0 - wx0) as f32;
+            let lx1 = (x1 - wx0) as f32;
+            let ly0 = (y0 - wy0) as f32;
+            let ly1 = (y1 - wy0) as f32;
+
+            for i in 0..kps.len() {
+                let kp = kps.get(i).map_err(|e| format!("kp get: {e}"))?;
+                let kx = kp.pt().x;
+                let ky = kp.pt().y;
+                if kx >= lx0 && kx < lx1 && ky >= ly0 && ky < ly1 {
+                    pts_flat.push(kx + wx0 as f32);
+                    pts_flat.push(ky + wy0 as f32);
+                    sizes.push(kp.size());
+                    angles.push(kp.angle());
+                    let off = i * 128 * 4;
+                    for chunk in des_bytes[off..off + 128 * 4].chunks_exact(4) {
+                        desc_flat.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+            }
+            if windows_processed % 25 == 0 {
+                progress_cb(format!("Đang trích SIFT ({windows_processed} vùng)..."));
+            }
+        }
+    }
+
+    let n_kp = sizes.len();
+    if n_kp == 0 {
+        return Err("Không tìm thấy dữ liệu tile bản đồ để tạo index SIFT.".to_string());
+    }
+    progress_cb(format!("Đang lưu index ({n_kp} keypoints)..."));
+
+    let meta_path = out_dir.join("index_meta.npz");
+    let meta_file = File::create(&meta_path).map_err(|e| format!("Create npz: {e}"))?;
+    let mut zip = zip::ZipWriter::new(meta_file);
+    let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+    for (name, bytes) in [
+        ("pts.npy", encode_npy_f32(&[n_kp, 2], &pts_flat)),
+        ("sizes.npy", encode_npy_f32(&[n_kp], &sizes)),
+        ("angles.npy", encode_npy_f32(&[n_kp], &angles)),
+        ("descriptors.npy", encode_npy_f32(&[n_kp, 128], &desc_flat)),
+        ("z1_scale_to_z0.npy", encode_npy_f32(&[], &[2.0])),
+    ] {
+        zip.start_file(name, opt).map_err(|e| format!("Zip start: {e}"))?;
+        zip.write_all(&bytes).map_err(|e| format!("Zip write: {e}"))?;
+    }
+    zip.finish().map_err(|e| format!("Zip finish: {e}"))?;
+
+    let mut desc_mat = Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0))
+        .map_err(|e| format!("Mat desc: {e}"))?;
+    {
+        let dst = desc_mat.data_bytes_mut().map_err(|e| format!("desc mut: {e}"))?;
+        for (dst_chunk, &val) in dst.chunks_exact_mut(4).zip(desc_flat.iter()) {
+            dst_chunk.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    let kd = flann::KDTreeIndexParams::new(4).map_err(|e| format!("KDTree: {e}"))?;
+    let params: flann::IndexParams = kd.into();
+    let flann_idx = flann::Index::new(
+        &desc_mat,
+        &params,
+        flann::flann_distance_t::FLANN_DIST_EUCLIDEAN,
+    )
+    .map_err(|e| format!("FLANN build: {e}"))?;
+    flann_idx
+        .save(&*out_dir.join("flann_rs.index").to_string_lossy())
+        .map_err(|e| format!("FLANN save: {e}"))?;
+
+    progress_cb(format!("Hoàn tất index ({n_kp} keypoints)"));
+    Ok(out_dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npy_f32_roundtrip_and_coord_conversion() {
+        let vals = vec![1.5f32, -2.25, 3.75, 4.0];
+        let encoded = encode_npy_f32(&[2, 2], &vals);
+        let (shape, decoded) = read_npy_f32_bytes(&encoded).unwrap();
+        assert_eq!(shape, vec![2, 2]);
+        assert_eq!(decoded, vals);
+
+        let [mx, my] = locator_z0_to_map_xy(19312.6, 11376.2, [24207.0, 16411.0]);
+        assert!((mx - (-798.4)).abs() < 1e-3);
+        assert!((my - (-938.8)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn odometry_recovers_synthetic_shift_and_rejects_unrelated() {
+        let side = 170i32;
+        let make_tex = |dx: f64, dy: f64, phase: f64| -> Mat {
+            let mut m = Mat::new_rows_cols_with_default(side, side, CV_8UC1, Scalar::all(0.0)).unwrap();
+            let bytes = m.data_bytes_mut().unwrap();
+            for y in 0..side {
+                for x in 0..side {
+                    let xf = x as f64 - dx;
+                    let yf = y as f64 - dy;
+                    let v = 128.0
+                        + 45.0 * (xf * 0.17 + phase).sin()
+                        + 40.0 * (yf * 0.21 - phase).cos()
+                        + 30.0 * ((xf + yf) * 0.11).sin();
+                    bytes[(y * side + x) as usize] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            m
+        };
+
+        let prev = make_tex(0.0, 0.0, 0.0);
+        // Terrain shifted by (-10, +7) in curr -> player moved (+10, -7)
+        let curr = make_tex(-10.0, 7.0, 0.0);
+        let (mx, my, score) = TeyvatMinimapLocator::estimate_minimap_odometry(&prev, &curr)
+            .unwrap()
+            .expect("should match shifted minimap");
+        assert!((mx - 10.0).abs() < 0.6, "mx={mx}");
+        assert!((my - (-7.0)).abs() < 0.6, "my={my}");
+        assert!(score > 0.85, "score={score}");
+
+        let mut unrelated =
+            Mat::new_rows_cols_with_default(side, side, CV_8UC1, Scalar::all(0.0)).unwrap();
+        {
+            let bytes = unrelated.data_bytes_mut().unwrap();
+            for y in 0..side {
+                for x in 0..side {
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    let v = 128.0
+                        + 55.0 * (xf * 0.37 - yf * 0.29).cos()
+                        + 45.0 * ((xf * 0.43 + yf * 0.19).sin());
+                    bytes[(y * side + x) as usize] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        assert!(
+            TeyvatMinimapLocator::estimate_minimap_odometry(&prev, &unrelated)
+                .unwrap()
+                .is_none(),
+            "unrelated frame should be rejected"
+        );
+    }
+}

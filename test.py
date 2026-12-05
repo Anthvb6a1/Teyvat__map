@@ -14,6 +14,10 @@ Phím tắt:
     K  - bật/tắt tên vùng đất
     R  - nạp lại markers từ spot_kinds.json + refresh anchors
     Home - fit toàn map
+    L    - bật/tắt theo dõi vị trí trực tiếp (Live)
+    F    - bật/tắt bám camera theo nhân vật
+    B    - thu nhỏ thành bong bóng nổi
+    Ctrl+V - định vị từ ảnh trong clipboard
 """
 import sys, math, json, time, gzip, re, argparse, unicodedata, marshal
 from collections import Counter, OrderedDict
@@ -21,12 +25,37 @@ from io import BytesIO
 from pathlib import Path
 
 import requests
-from PySide6.QtCore import Qt, QSize, QObject, QRunnable, Signal, Slot, QThread, QThreadPool, QTimer
-from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QFont, QPen, QIcon
+from PySide6.QtCore import (
+    Qt, QSize, QObject, QRunnable, Signal, Slot, QThread, QThreadPool, QTimer,
+    QEvent, QPoint,
+)
+from PySide6.QtGui import (
+    QPixmap, QImage, QPainter, QPainterPath, QColor, QFont, QPen, QIcon,
+    QGuiApplication, QKeySequence, QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QLineEdit, QPushButton, QScrollArea, QToolButton,
+    QLabel, QLineEdit, QPushButton, QScrollArea, QToolButton, QFileDialog, QMenu,
 )
+
+try:
+    import numpy as np
+    from minimap_locator import (
+        DEFAULT_CACHE_INDEX_DIR,
+        TeyvatMinimapLocator,
+        build_index,
+        capture_game_hud_roi,
+        locator_z0_to_map_xy,
+        read_image_unicode,
+        resolve_index_dir,
+    )
+    LOCATOR_AVAILABLE = True
+    LOCATOR_IMPORT_ERROR = ""
+except Exception as exc:
+    np = None
+    DEFAULT_CACHE_INDEX_DIR = Path.home() / ".cache" / "teyvat_map" / "locator_index"
+    LOCATOR_AVAILABLE = False
+    LOCATOR_IMPORT_ERROR = str(exc)
 
 
 # ============================================================
@@ -567,12 +596,136 @@ class IconWorker(QRunnable):
         self.signals.done.emit(self.label_id, self.save_path.name, b"")
 
 
+def qimage_to_bgr(qimg):
+    """Convert a Qt QImage into a contiguous HxWx3 uint8 BGR numpy array."""
+    if np is None or qimg is None or qimg.isNull():
+        return None
+    bgr_img = qimg.convertToFormat(QImage.Format_BGR888)
+    w, h = bgr_img.width(), bgr_img.height()
+    bpl = bgr_img.bytesPerLine()
+    buf = np.frombuffer(bgr_img.constBits(), dtype=np.uint8, count=h * bpl)
+    return np.ascontiguousarray(buf.reshape((h, bpl))[:, : w * 3].reshape((h, w, 3)).copy())
+
+
+class LocatorInitWorker(QThread):
+    ready = Signal(object, str)
+    missing = Signal()
+    failed = Signal(str)
+
+    def __init__(self, explicit_dir=None, base_dir=None):
+        super().__init__()
+        self.explicit_dir = explicit_dir
+        self.base_dir = base_dir
+
+    def run(self):
+        if not LOCATOR_AVAILABLE:
+            self.failed.emit(LOCATOR_IMPORT_ERROR or "Thiếu module minimap_locator.")
+            return
+        try:
+            idx_dir = resolve_index_dir(self.explicit_dir, self.base_dir)
+            if idx_dir is None:
+                self.missing.emit()
+                return
+            locator = TeyvatMinimapLocator(idx_dir)
+            self.ready.emit(locator, str(idx_dir))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class IndexBuildWorker(QThread):
+    progress = Signal(str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, tile_root, out_dir):
+        super().__init__()
+        self.tile_root = tile_root
+        self.out_dir = out_dir
+
+    def run(self):
+        try:
+            out_path = build_index(
+                map_root=self.tile_root,
+                out_dir=self.out_dir,
+                progress_cb=self.progress.emit,
+            )
+            self.done.emit(str(out_path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SingleLocateWorker(QThread):
+    finished_locate = Signal(object, str)
+    failed = Signal(str)
+
+    def __init__(self, locator, img_bgr, source_label):
+        super().__init__()
+        self.locator = locator
+        self.img_bgr = img_bgr
+        self.source_label = source_label
+
+    def run(self):
+        try:
+            res = self.locator.locate_global(self.img_bgr)
+            self.finished_locate.emit(res, self.source_label)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LiveTrackWorker(QThread):
+    located = Signal(dict, str)
+    status = Signal(str)
+
+    def __init__(self, locator, interval_ms=250):
+        super().__init__()
+        self.locator = locator
+        self.interval_ms = max(80, int(interval_ms))
+        self._last_z0 = None
+        self._last_status = None
+        self._last_status_ts = 0.0
+
+    def _emit_status(self, msg):
+        now = time.monotonic()
+        if msg != self._last_status or (now - self._last_status_ts) >= 2.0:
+            self._last_status = msg
+            self._last_status_ts = now
+            self.status.emit(msg)
+
+    def run(self):
+        while not self.isInterruptionRequested():
+            t_start = time.monotonic()
+            try:
+                roi_bgr, full_size, source_label = capture_game_hud_roi()
+                res = self.locator.locate_with_fallback(
+                    roi_bgr,
+                    prev_z0_xy=self._last_z0,
+                    full_size=full_size,
+                )
+                if res is not None:
+                    self._last_z0 = (res["x_z0"], res["y_z0"])
+                    self._last_status = None
+                    self.located.emit(res, source_label)
+                else:
+                    self._emit_status(f"Chưa khớp minimap ({source_label})")
+            except Exception as exc:
+                self._emit_status(f"Live: {exc}")
+
+            elapsed_ms = (time.monotonic() - t_start) * 1000.0
+            remaining_ms = max(25, int(self.interval_ms - elapsed_ms))
+            waited = 0
+            while waited < remaining_ms and not self.isInterruptionRequested():
+                step = min(25, remaining_ms - waited)
+                self.msleep(step)
+                waited += step
+
+
 # ============================================================
 # MAP WIDGET
 # ============================================================
 class MapWidget(QWidget):
     MAX_TILE_CACHE = 800
     ZOOM_STEP = 0.25
+    follow_changed = Signal(bool)
 
     def __init__(self, tile_base, total_size, origin, min_z, max_z, markers,
                  settings=None):
@@ -631,6 +784,13 @@ class MapWidget(QWidget):
         self.show_anchors = settings.get("show_anchors", True)
         self._font_cache = {}
 
+        # Player locator overlay
+        self.player_pos = None
+        self.player_footprint_r = 0.0
+        self.player_meta = None
+        self.follow_player = bool(settings.get("follow_player", True))
+        self.bubble_overlay = None
+
         # Tiles
         self.tile_cache = OrderedDict()
         self.tile_pending = set()
@@ -655,11 +815,16 @@ class MapWidget(QWidget):
         self.setMinimumSize(900, 600)
 
     # ---------- Setup ----------
+    def _notify_bubble(self):
+        if self.bubble_overlay is not None and self.bubble_overlay.isVisible():
+            self.bubble_overlay.update()
+
     def set_markers(self, markers):
         self.markers = markers
         self.marker_index = MarkerIndex(markers) if markers else None
         self.hovered_marker = None
         self.update()
+        self._notify_bubble()
 
     def set_visible_label_ids(self, label_ids):
         self.visible_label_ids = None if label_ids is None else set(label_ids)
@@ -667,6 +832,7 @@ class MapWidget(QWidget):
                 and self.hovered_marker.label_id not in self.visible_label_ids):
             self.hovered_marker = None
         self.update()
+        self._notify_bubble()
 
     def set_icon_map(self, mapping):
         self.icon_file_map = mapping or {}
@@ -691,6 +857,43 @@ class MapWidget(QWidget):
         self.anchors_parent = parents
         self.anchors_child = children
         print(f"✅ Anchors: {len(parents)} parents, {len(children)} children")
+        self.update()
+
+    # ---------- Player Locator ----------
+    def set_follow_player(self, enabled):
+        enabled = bool(enabled)
+        if self.follow_player != enabled:
+            self.follow_player = enabled
+            self.follow_changed.emit(enabled)
+        if enabled and self.player_pos is not None:
+            self.center = self.player_pos
+        self.update()
+
+    def set_player_location(
+        self,
+        map_x,
+        map_y,
+        footprint_r=0.0,
+        meta=None,
+        center_on_player=False,
+        ensure_min_zoom=None,
+    ):
+        self.player_pos = (float(map_x), float(map_y))
+        self.player_footprint_r = max(0.0, float(footprint_r))
+        self.player_meta = meta
+        if ensure_min_zoom is not None and self.zoom < ensure_min_zoom:
+            self.zoom = max(self.min_zoom_ui, min(self.max_zoom_ui, float(ensure_min_zoom)))
+        if center_on_player or self.follow_player:
+            self.center = self.player_pos
+        self.update()
+        self._notify_bubble()
+
+    def focus_player(self, ensure_min_zoom=-1.5):
+        if self.player_pos is None:
+            return
+        self.center = self.player_pos
+        if ensure_min_zoom is not None and self.zoom < ensure_min_zoom:
+            self.zoom = max(self.min_zoom_ui, min(self.max_zoom_ui, float(ensure_min_zoom)))
         self.update()
 
     # ---------- View ----------
@@ -781,6 +984,7 @@ class MapWidget(QWidget):
         while len(self.tile_cache) > self.MAX_TILE_CACHE:
             self.tile_cache.popitem(last=False)
         self.update()
+        self._notify_bubble()
 
     def _find_tile_fallback(self, tx, ty, tz):
         for n in (1, 2, 3):
@@ -881,6 +1085,7 @@ class MapWidget(QWidget):
                 del self.marker_pixmap_cache[k]
         self.underground_pixmap_cache.clear()
         self.update()
+        self._notify_bubble()
 
     def _get_fallback_pixmap(self, label_id, size):
         key = (label_id, size, "fallback")
@@ -1120,6 +1325,45 @@ class MapWidget(QWidget):
         p.setPen(color)
         p.drawText(tx, ty, a.name)
 
+    def _paint_player(self, p, left, top, s):
+        if self.player_pos is None:
+            return
+        px, py = self.player_pos
+        sx = (px - left) * s
+        sy = (py - top) * s
+        W, H = self.width(), self.height()
+
+        r_fp = self.player_footprint_r * s
+        if sx + max(24.0, r_fp) < 0 or sy + max(24.0, r_fp) < 0 or sx - max(24.0, r_fp) > W or sy - max(24.0, r_fp) > H:
+            return
+
+        p.save()
+        if r_fp >= 8.0:
+            p.setBrush(QColor(56, 189, 248, 28))
+            p.setPen(QPen(QColor(250, 204, 21, 190), 1.8, Qt.DashLine))
+            p.drawEllipse(int(round(sx - r_fp)), int(round(sy - r_fp)), int(round(2 * r_fp)), int(round(2 * r_fp)))
+
+        # Outer glow ring
+        p.setBrush(QColor(34, 197, 94, 70))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(int(round(sx - 14)), int(round(sy - 14)), 28, 28)
+
+        # Short crosshair ticks
+        p.setPen(QPen(QColor(248, 250, 252, 220), 1.5))
+        p.drawLine(int(round(sx - 12)), int(round(sy)), int(round(sx - 7)), int(round(sy)))
+        p.drawLine(int(round(sx + 7)), int(round(sy)), int(round(sx + 12)), int(round(sy)))
+        p.drawLine(int(round(sx)), int(round(sy - 12)), int(round(sx)), int(round(sy - 7)))
+        p.drawLine(int(round(sx)), int(round(sy + 7)), int(round(sx)), int(round(sy + 12)))
+
+        # Crisp center beacon
+        p.setPen(QPen(QColor(15, 23, 42, 240), 2.5))
+        p.setBrush(QColor(34, 197, 94, 255))
+        p.drawEllipse(int(round(sx - 6.5)), int(round(sy - 6.5)), 13, 13)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 1.4))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(int(round(sx - 5)), int(round(sy - 5)), 10, 10)
+        p.restore()
+
     # ---------- Paint main ----------
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -1150,6 +1394,7 @@ class MapWidget(QWidget):
             p.drawText(20, 30, f"Zoom in ({count} tiles)")
             self._paint_anchors(p, left, top, s)
             self._paint_markers(p, left, top, s)
+            self._paint_player(p, left, top, s)
             self._draw_info_bar(p, tz, 0, 0)
             return
 
@@ -1181,6 +1426,7 @@ class MapWidget(QWidget):
 
         self._paint_anchors(p, left, top, s)
         self._paint_markers(p, left, top, s)
+        self._paint_player(p, left, top, s)
         self._draw_info_bar(p, tz, drawn, missing)
 
     def _draw_info_bar(self, p, tz, drawn, missing):
@@ -1193,11 +1439,13 @@ class MapWidget(QWidget):
               f"| drawn {drawn} | missing {missing} | "
               f"cache {len(self.tile_cache)} | pending {len(self.tile_pending)} "
               f"| icons pending {len(self.icon_pending)}")
+        if self.player_pos is not None:
+            l1 += f" | player ({self.player_pos[0]:.0f}, {self.player_pos[1]:.0f})"
         l2 = (f"markers: {self.visible_marker_count}/{len(self.markers)} "
               f"[H:{'ON' if self.show_markers else 'OFF'}]  "
               f"anchors [K:{'ON' if self.show_anchors else 'OFF'}]  "
               f"[U:{'under' if self.show_underground else 'surface'}]  "
-              f"| R:refresh  Home:fit")
+              f"| R:refresh  Home:fit  L:live  F:follow  B:bong bóng  Ctrl+V:ảnh")
         p.drawText(8, H - 28, l1)
         p.setPen(QColor(160, 200, 255))
         p.drawText(8, H - 10, l2)
@@ -1240,6 +1488,9 @@ class MapWidget(QWidget):
         if self._dragging and self._last_mouse is not None:
             d = ev.position() - self._last_mouse
             self._last_mouse = ev.position()
+            if (d.x() != 0 or d.y() != 0) and self.follow_player:
+                self.follow_player = False
+                self.follow_changed.emit(False)
             s = 2 ** self.zoom
             self.center = (self.center[0] - d.x() / s,
                            self.center[1] - d.y() / s)
@@ -1288,6 +1539,7 @@ class MapWidget(QWidget):
             self.show_markers = not self.show_markers
             print(f"Markers: {'ON' if self.show_markers else 'OFF'}")
             self.update()
+            self._notify_bubble()
             w = self.window()
             if hasattr(w, "save_settings"):
                 w.save_settings()
@@ -1295,6 +1547,7 @@ class MapWidget(QWidget):
             self.show_underground = not self.show_underground
             print(f"Underground: {self.show_underground}")
             self.update()
+            self._notify_bubble()
             w = self.window()
             if hasattr(w, "save_settings"):
                 w.save_settings()
@@ -1310,13 +1563,303 @@ class MapWidget(QWidget):
             w = self.window()
             if hasattr(w, "refresh_all"):
                 w.refresh_all()
+        elif k == Qt.Key_L:
+            w = self.window()
+            if hasattr(w, "toggle_live_tracking"):
+                w.toggle_live_tracking()
+        elif k == Qt.Key_F:
+            w = self.window()
+            if hasattr(w, "toggle_follow_player"):
+                w.toggle_follow_player()
+        elif k == Qt.Key_B:
+            w = self.window()
+            if hasattr(w, "enter_bubble_mode"):
+                w.enter_bubble_mode()
+
+
+# ============================================================
+# FLOATING MAP BUBBLE (CHAT-HEAD)
+# ============================================================
+class MapBubbleWidget(QWidget):
+    restore_requested = Signal()
+    moved = Signal(int, int)
+    size_changed = Signal(int)
+    toggle_live_requested = Signal()
+    disable_auto_bubble_requested = Signal()
+    quit_requested = Signal()
+
+    def __init__(self, map_widget, diameter=220):
+        super().__init__(
+            None,
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+        self.map_widget = map_widget
+        self.margin = 6
+        self.zoom_factor = 1.0
+        self.is_live = False
+        self._dragging = False
+        self._drag_moved = False
+        self._press_global = QPoint()
+        self._press_win = QPoint()
+
+        self.set_diameter(diameter)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip(
+            "Kéo để di chuyển tự do · Nhấp để mở bản đồ · "
+            "Cuộn chuột để zoom · Chuột phải để tùy chọn"
+        )
+
+    def set_diameter(self, diameter):
+        self.bubble_diameter = max(140, min(360, int(diameter)))
+        self.setFixedSize(self.bubble_diameter, self.bubble_diameter)
+        self.update()
+
+    def set_live(self, is_live):
+        is_live = bool(is_live)
+        if self.is_live != is_live:
+            self.is_live = is_live
+            self.update()
+
+    def reset_zoom(self):
+        self.zoom_factor = 1.0
+        self.update()
+
+    def paintEvent(self, ev):
+        mw = self.map_widget
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        d = float(self.bubble_diameter)
+        cx_ui = d * 0.5
+        cy_ui = d * 0.5
+        bubble_r = max(20.0, d * 0.5 - self.margin)
+
+        # Subtle outer shadow
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 125))
+        p.drawEllipse(
+            int(round(cx_ui - bubble_r - 3)),
+            int(round(cy_ui - bubble_r - 2)),
+            int(round(2 * (bubble_r + 3))),
+            int(round(2 * (bubble_r + 3))),
+        )
+
+        clip = QPainterPath()
+        clip.addEllipse(cx_ui - bubble_r, cy_ui - bubble_r, 2 * bubble_r, 2 * bubble_r)
+
+        p.save()
+        p.setClipPath(clip)
+        p.fillRect(self.rect(), QColor(15, 18, 25))
+
+        center = mw.player_pos if mw.player_pos is not None else mw.center
+        base_r = (
+            mw.player_footprint_r
+            if (mw.player_pos is not None and mw.player_footprint_r >= 20.0)
+            else 142.0
+        )
+        world_r = max(24.0, base_r / self.zoom_factor)
+        s = bubble_r / world_r
+        zoom = math.log2(max(s, 1e-4))
+        tz = max(mw.tile_min_z, min(mw.tile_max_z, int(math.floor(zoom + 0.5))))
+        tile_map_size = TILE_SIZE / (2 ** tz)
+        draw_size = TILE_SIZE * 2 ** (zoom - tz)
+        ox, oy = mw.origin
+
+        left = center[0] - world_r
+        top = center[1] - world_r
+        right = center[0] + world_r
+        bottom = center[1] + world_r
+
+        tx_min = max(0, math.floor((left + ox) / tile_map_size))
+        tx_max = max(0, math.floor((right + ox) / tile_map_size))
+        ty_min = max(0, math.floor((top + oy) / tile_map_size))
+        ty_max = max(0, math.floor((bottom + oy) / tile_map_size))
+        max_tx = math.ceil(mw.total_size[0] / TILE_SIZE * 2 ** tz)
+        max_ty = math.ceil(mw.total_size[1] / TILE_SIZE * 2 ** tz)
+        tx_max = min(tx_max, max_tx)
+        ty_max = min(ty_max, max_ty)
+
+        for tx in range(tx_min, tx_max + 1):
+            for ty in range(ty_min, ty_max + 1):
+                tile_marker_x = tx * tile_map_size - ox
+                tile_marker_y = ty * tile_map_size - oy
+                sx = int(round(cx_ui + (tile_marker_x - center[0]) * s))
+                sy = int(round(cy_ui + (tile_marker_y - center[1]) * s))
+                tw = int(math.ceil(draw_size)) + 1
+
+                pix = mw._load_tile(tx, ty, tz)
+                if pix:
+                    p.drawPixmap(sx, sy, tw, tw, pix, 0, 0, TILE_SIZE, TILE_SIZE)
+                else:
+                    fb = mw._find_tile_fallback(tx, ty, tz)
+                    if fb:
+                        fpix, fsx, fsy, fsw, fsh = fb
+                        p.drawPixmap(sx, sy, tw, tw, fpix, fsx, fsy, fsw, fsh)
+                    else:
+                        p.fillRect(sx, sy, tw, tw, QColor(25, 30, 40))
+                    mw._request_tile(tx, ty, tz)
+
+        # Markers inside the yellow circle
+        if mw.marker_index and mw.show_markers:
+            cand = mw.marker_index.query(left, top, right, bottom)
+            if not mw.show_underground:
+                cand = [m for m in cand if not m.underground]
+            if mw.visible_label_ids is not None:
+                cand = [m for m in cand if m.label_id in mw.visible_label_ids]
+            if len(cand) <= 400:
+                icon_size = max(18, min(32, round(bubble_r * 0.26)))
+                for m in cand:
+                    msx = cx_ui + (m.x - center[0]) * s
+                    msy = cy_ui + (m.y - center[1]) * s
+                    if m.underground:
+                        upix = mw._get_underground_marker_pixmap(m.label_id, icon_size)
+                        if upix is not None:
+                            p.drawPixmap(
+                                int(round(msx - upix.width() / 2)),
+                                int(round(msy - upix.height())),
+                                upix,
+                            )
+                            continue
+                    pin_w = max(1, round(icon_size * mw.marker_pin.width() / mw.marker_pin.height()))
+                    pix = mw._get_marker_pixmap(m.label_id, icon_size)
+                    p.drawPixmap(
+                        int(round(msx - pin_w / 2)),
+                        int(round(msy - icon_size * MARKER_PIN_TIP_Y)),
+                        pix,
+                    )
+
+        # Center player beacon
+        p.setBrush(QColor(34, 197, 94, 70))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(int(round(cx_ui - 11)), int(round(cy_ui - 11)), 22, 22)
+
+        p.setPen(QPen(QColor(248, 250, 252, 225), 1.4))
+        p.drawLine(int(round(cx_ui - 10)), int(round(cy_ui)), int(round(cx_ui - 6)), int(round(cy_ui)))
+        p.drawLine(int(round(cx_ui + 6)), int(round(cy_ui)), int(round(cx_ui + 10)), int(round(cy_ui)))
+        p.drawLine(int(round(cx_ui)), int(round(cy_ui - 10)), int(round(cx_ui)), int(round(cy_ui - 6)))
+        p.drawLine(int(round(cx_ui)), int(round(cy_ui + 6)), int(round(cx_ui)), int(round(cy_ui + 10)))
+
+        p.setPen(QPen(QColor(15, 23, 42, 240), 2.2))
+        p.setBrush(QColor(34, 197, 94, 255))
+        p.drawEllipse(int(round(cx_ui - 5)), int(round(cy_ui - 5)), 10, 10)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 1.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(int(round(cx_ui - 3.8)), int(round(cy_ui - 3.8)), 7.6, 7.6)
+
+        p.restore()
+
+        # Yellow circle ring matching the locator footprint
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(15, 23, 42, 230), 4.2))
+        p.drawEllipse(
+            int(round(cx_ui - bubble_r)),
+            int(round(cy_ui - bubble_r)),
+            int(round(2 * bubble_r)),
+            int(round(2 * bubble_r)),
+        )
+        p.setPen(QPen(QColor(250, 204, 21, 240), 2.4))
+        p.drawEllipse(
+            int(round(cx_ui - bubble_r)),
+            int(round(cy_ui - bubble_r)),
+            int(round(2 * bubble_r)),
+            int(round(2 * bubble_r)),
+        )
+
+        if self.is_live:
+            dot_x = cx_ui + (bubble_r - 1.0) * 0.7071
+            dot_y = cy_ui - (bubble_r - 1.0) * 0.7071
+            p.setPen(QPen(QColor(15, 23, 42, 245), 2.0))
+            p.setBrush(QColor(34, 197, 94, 255))
+            p.drawEllipse(int(round(dot_x - 5)), int(round(dot_y - 5)), 10, 10)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self._dragging = True
+            self._drag_moved = False
+            self._press_global = ev.globalPosition().toPoint()
+            self._press_win = self.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            ev.accept()
+
+    def mouseMoveEvent(self, ev):
+        if self._dragging:
+            delta = ev.globalPosition().toPoint() - self._press_global
+            if not self._drag_moved and delta.manhattanLength() >= 6:
+                self._drag_moved = True
+            if self._drag_moved:
+                self.move(self._press_win + delta)
+            ev.accept()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self._dragging:
+            self._dragging = False
+            self.setCursor(Qt.OpenHandCursor)
+            if self._drag_moved:
+                self.moved.emit(self.x(), self.y())
+            else:
+                self.restore_requested.emit()
+            ev.accept()
+
+    def wheelEvent(self, ev):
+        d = ev.angleDelta().y()
+        if d == 0:
+            return
+        factor = 1.12 if d > 0 else (1.0 / 1.12)
+        self.zoom_factor = max(0.5, min(2.5, self.zoom_factor * factor))
+        self.update()
+        ev.accept()
+
+    def contextMenuEvent(self, ev):
+        menu = QMenu(self)
+        act_restore = menu.addAction("Mở bản đồ đầy đủ")
+        act_live = menu.addAction("Theo dõi live [L]")
+        act_live.setCheckable(True)
+        act_live.setChecked(self.is_live)
+        act_reset = menu.addAction("Đặt lại vùng vòng vàng (1:1)")
+        menu.addSeparator()
+
+        size_actions = {}
+        for label, sz in (("Nhỏ (170px)", 170), ("Vừa (220px)", 220), ("Lớn (280px)", 280)):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(abs(self.bubble_diameter - sz) <= 10)
+            size_actions[act] = sz
+
+        menu.addSeparator()
+        act_disable = menu.addAction("Tắt tự động bong bóng")
+        act_quit = menu.addAction("Thoát ứng dụng")
+
+        chosen = menu.exec(ev.globalPos())
+        if chosen is None:
+            return
+        if chosen == act_restore:
+            self.restore_requested.emit()
+        elif chosen == act_live:
+            self.toggle_live_requested.emit()
+        elif chosen == act_reset:
+            self.reset_zoom()
+        elif chosen in size_actions:
+            sz = size_actions[chosen]
+            self.set_diameter(sz)
+            self.size_changed.emit(sz)
+        elif chosen == act_disable:
+            self.disable_auto_bubble_requested.emit()
+        elif chosen == act_quit:
+            self.quit_requested.emit()
 
 
 # ============================================================
 # MAIN WINDOW
 # ============================================================
 class MapWindow(QWidget):
-    def __init__(self, force_refresh=False):
+    def __init__(self, force_refresh=False, index_dir=None):
         super().__init__()
         self.setWindowTitle("Teyvat Interactive Map Viewer")
         self.settings = load_user_settings()
@@ -1330,6 +1873,7 @@ class MapWindow(QWidget):
             self.resize(1440, 900)
 
         self.force_refresh = force_refresh
+        self.explicit_index_dir = index_dir
         self.meta_data = None
         self.markers_data = None
         self.anchors_data = None
@@ -1338,6 +1882,43 @@ class MapWindow(QWidget):
         self.all_marker_label_ids = set()
         self.icon_filter_buttons = {}
         self.icon_filter_status = None
+
+        # Minimap locator state
+        self.locator = None
+        self.locator_index_dir = None
+        self._locator_state = "loading" if LOCATOR_AVAILABLE else "error"
+        self._locator_status_text = (
+            "Đang nạp FLANN index..."
+            if LOCATOR_AVAILABLE
+            else f"Không khả dụng: {LOCATOR_IMPORT_ERROR}"
+        )
+        self._locator_init_worker = None
+        self._index_build_worker = None
+        self._single_locate_worker = None
+        self._live_worker = None
+
+        self.locator_badge = None
+        self.live_track_btn = None
+        self.follow_btn = None
+        self.locate_img_btn = None
+        self.focus_player_btn = None
+        self.auto_bubble_btn = None
+        self.bubble_now_btn = None
+        self.build_index_btn = None
+        self.locator_info_label = None
+
+        self.auto_bubble_enabled = bool(self.settings.get("auto_bubble", True))
+        self.bubble_size = max(140, min(360, int(self.settings.get("bubble_size", 220))))
+        self.bubble = None
+        self._suppress_auto_bubble = False
+        self._is_closing = False
+
+        app = QApplication.instance()
+        if app is not None:
+            app.applicationStateChanged.connect(self._on_app_state_changed)
+
+        self.paste_shortcut = QShortcut(QKeySequence.Paste, self)
+        self.paste_shortcut.activated.connect(self._handle_paste_shortcut)
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -1349,17 +1930,43 @@ class MapWindow(QWidget):
             self.settings["show_markers"] = self.map_widget.show_markers
             self.settings["show_underground"] = self.map_widget.show_underground
             self.settings["show_anchors"] = self.map_widget.show_anchors
+            self.settings["follow_player"] = self.map_widget.follow_player
             self.settings["zoom"] = self.map_widget.zoom
             self.settings["center"] = list(self.map_widget.center)
         self.settings["visible_label_ids"] = sorted(self.visible_label_ids)
-        pos = self.pos()
-        size = self.size()
-        self.settings["window"] = [pos.x(), pos.y(), size.width(), size.height()]
+        self.settings["auto_bubble"] = self.auto_bubble_enabled
+        self.settings["bubble_size"] = self.bubble_size
+        if self.bubble is not None:
+            self.settings["bubble_pos"] = [self.bubble.x(), self.bubble.y()]
+        if self.isVisible() and not self.isMinimized():
+            pos = self.pos()
+            size = self.size()
+            self.settings["window"] = [pos.x(), pos.y(), size.width(), size.height()]
         save_user_settings(self.settings)
 
     def closeEvent(self, event):
+        self._is_closing = True
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.applicationStateChanged.disconnect(self._on_app_state_changed)
+            except (TypeError, RuntimeError):
+                pass
+        if self.bubble is not None:
+            self.bubble.close()
+        if self._live_worker is not None and self._live_worker.isRunning():
+            self._live_worker.requestInterruption()
+            self._live_worker.wait(1500)
+        if self._single_locate_worker is not None and self._single_locate_worker.isRunning():
+            self._single_locate_worker.wait(1000)
+        if self._locator_init_worker is not None and self._locator_init_worker.isRunning():
+            self._locator_init_worker.wait(1000)
+        if self._index_build_worker is not None and self._index_build_worker.isRunning():
+            self._index_build_worker.wait(1000)
         self.save_settings()
         super().closeEvent(event)
+        if app is not None and not getattr(self, "_skip_app_quit", False):
+            app.quit()
 
     def _start_workers(self):
         self.meta_worker = MetaWorker()
@@ -1373,6 +1980,9 @@ class MapWindow(QWidget):
         self.anchors_worker = AnchorWorker(force=self.force_refresh)
         self.anchors_worker.result.connect(self._on_anchors)
         self.anchors_worker.start()
+
+        if LOCATOR_AVAILABLE:
+            self._start_locator_init()
 
     @Slot(object, object, str, int, int)
     def _on_meta(self, total, origin, version, min_z, max_z):
@@ -1427,6 +2037,7 @@ class MapWindow(QWidget):
         tile_base = TILE_BASE_FMT.format(map_id=MAP_ID, version=version)
         self.map_widget = MapWidget(tile_base, total, origin,
                                     min_z, max_z, markers, self.settings)
+        self.map_widget.follow_changed.connect(self._on_follow_changed)
         self.map_widget.set_icon_map(icon_map)
         self.map_widget.set_anchors(self.anchors_data)
         self.all_marker_label_ids = {marker.label_id for marker in markers}
@@ -1508,6 +2119,39 @@ class MapWindow(QWidget):
                 color: #e2fbff;
             }
             QPushButton#showAllButton:hover { background: #20616c; }
+            QWidget#locatorSection {
+                border-bottom: 1px solid #26323e;
+                padding-bottom: 8px;
+                margin-bottom: 2px;
+            }
+            QLabel#locatorBadge {
+                background: #1b2835;
+                color: #93c5fd;
+                border: 1px solid #2b4257;
+                border-radius: 6px;
+                padding: 2px 7px;
+                font-size: 10px;
+                font-weight: 700;
+            }
+            QLabel#locatorInfo {
+                background: #151e29;
+                color: #b9d8e8;
+                border: 1px solid #263544;
+                border-radius: 6px;
+                padding: 6px 8px;
+                font-size: 11px;
+            }
+            QPushButton#liveTrackButton:checked {
+                background: #14532d;
+                border-color: #22c55e;
+                color: #dcfce7;
+            }
+            QPushButton#followCameraButton:checked,
+            QPushButton#autoBubbleButton:checked {
+                background: #1e3a5f;
+                border-color: #38bdf8;
+                color: #e0f2fe;
+            }
             QToolButton {
                 background: #1a232e;
                 color: #dce5ef;
@@ -1552,6 +2196,8 @@ class MapWindow(QWidget):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 14, 10, 10)
         layout.setSpacing(9)
+
+        layout.addWidget(self._build_locator_section(panel))
 
         title = QLabel("Bộ lọc bản đồ")
         title.setObjectName("filterTitle")
@@ -1677,7 +2323,478 @@ class MapWindow(QWidget):
         scroll.setWidget(grid_widget)
         layout.addWidget(scroll, 1)
         self._update_icon_filter_status()
+        self._sync_locator_ui()
         return panel
+
+    def _build_locator_section(self, panel):
+        section = QWidget(panel)
+        section.setObjectName("locatorSection")
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(0, 0, 0, 8)
+        layout.setSpacing(7)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        loc_title = QLabel("Định vị nhân vật")
+        loc_title.setObjectName("filterTitle")
+        self.locator_badge = QLabel("ĐANG NẠP")
+        self.locator_badge.setObjectName("locatorBadge")
+        header.addWidget(loc_title)
+        header.addStretch(1)
+        header.addWidget(self.locator_badge)
+        layout.addLayout(header)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(7)
+        self.live_track_btn = QPushButton("Theo dõi live [L]")
+        self.live_track_btn.setObjectName("liveTrackButton")
+        self.live_track_btn.setCheckable(True)
+        self.live_track_btn.setCursor(Qt.PointingHandCursor)
+        self.live_track_btn.toggled.connect(self.toggle_live_tracking)
+
+        self.follow_btn = QPushButton("Bám camera [F]")
+        self.follow_btn.setObjectName("followCameraButton")
+        self.follow_btn.setCheckable(True)
+        self.follow_btn.setCursor(Qt.PointingHandCursor)
+        self.follow_btn.toggled.connect(self.toggle_follow_player)
+
+        row1.addWidget(self.live_track_btn)
+        row1.addWidget(self.follow_btn)
+        layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(7)
+        self.locate_img_btn = QPushButton("Định vị ảnh...")
+        self.locate_img_btn.setCursor(Qt.PointingHandCursor)
+        self.locate_img_btn.setToolTip("Chọn ảnh chụp màn hình hoặc minimap (hoặc Ctrl+V để dán ảnh)")
+        self.locate_img_btn.clicked.connect(self._pick_and_locate_image)
+
+        self.focus_player_btn = QPushButton("Tới vị trí")
+        self.focus_player_btn.setCursor(Qt.PointingHandCursor)
+        self.focus_player_btn.clicked.connect(self._focus_player_clicked)
+
+        row2.addWidget(self.locate_img_btn)
+        row2.addWidget(self.focus_player_btn)
+        layout.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        row3.setSpacing(7)
+        self.auto_bubble_btn = QPushButton("Tự ẩn bong bóng")
+        self.auto_bubble_btn.setObjectName("autoBubbleButton")
+        self.auto_bubble_btn.setCheckable(True)
+        self.auto_bubble_btn.setCursor(Qt.PointingHandCursor)
+        self.auto_bubble_btn.setToolTip("Tự động thu nhỏ thành bong bóng nổi khi bấm ra ngoài cửa sổ map")
+        self.auto_bubble_btn.toggled.connect(self.toggle_auto_bubble)
+
+        self.bubble_now_btn = QPushButton("Bong bóng [B]")
+        self.bubble_now_btn.setCursor(Qt.PointingHandCursor)
+        self.bubble_now_btn.setToolTip("Thu nhỏ thành bong bóng nổi ngay bây giờ")
+        self.bubble_now_btn.clicked.connect(self.enter_bubble_mode)
+
+        row3.addWidget(self.auto_bubble_btn)
+        row3.addWidget(self.bubble_now_btn)
+        layout.addLayout(row3)
+
+        self.build_index_btn = QPushButton("Tạo index từ tile cache")
+        self.build_index_btn.setCursor(Qt.PointingHandCursor)
+        self.build_index_btn.clicked.connect(self._start_build_index)
+        self.build_index_btn.setVisible(False)
+        layout.addWidget(self.build_index_btn)
+
+        self.locator_info_label = QLabel(self._locator_status_text)
+        self.locator_info_label.setObjectName("locatorInfo")
+        self.locator_info_label.setWordWrap(True)
+        layout.addWidget(self.locator_info_label)
+
+        return section
+
+    # ---------- Locator Lifecycle & Handlers ----------
+    def _start_locator_init(self):
+        self._locator_state = "loading"
+        self._locator_status_text = "Đang nạp FLANN index..."
+        self._sync_locator_ui()
+        self._locator_init_worker = LocatorInitWorker(self.explicit_index_dir, BASE_DIR)
+        self._locator_init_worker.ready.connect(self._on_locator_ready)
+        self._locator_init_worker.missing.connect(self._on_locator_missing)
+        self._locator_init_worker.failed.connect(self._on_locator_failed)
+        self._locator_init_worker.start()
+
+    def _sync_locator_ui(self):
+        if self.locator_badge is None:
+            return
+        is_ready = self.locator is not None and self._locator_state == "ready"
+        is_building = self._locator_state == "building"
+        is_missing = self._locator_state == "missing"
+        is_live = self._live_worker is not None and self._live_worker.isRunning()
+        has_player = self.map_widget is not None and self.map_widget.player_pos is not None
+
+        self.live_track_btn.setEnabled(is_ready)
+        was_live_blocked = self.live_track_btn.blockSignals(True)
+        self.live_track_btn.setChecked(is_live)
+        self.live_track_btn.setText("Dừng live [L]" if is_live else "Theo dõi live [L]")
+        self.live_track_btn.blockSignals(was_live_blocked)
+
+        follow = (
+            self.map_widget.follow_player
+            if self.map_widget is not None
+            else bool(self.settings.get("follow_player", True))
+        )
+        was_follow_blocked = self.follow_btn.blockSignals(True)
+        self.follow_btn.setChecked(follow)
+        self.follow_btn.blockSignals(was_follow_blocked)
+
+        self.locate_img_btn.setEnabled(is_ready)
+        self.focus_player_btn.setEnabled(has_player)
+        if self.auto_bubble_btn is not None:
+            was_auto_blocked = self.auto_bubble_btn.blockSignals(True)
+            self.auto_bubble_btn.setChecked(self.auto_bubble_enabled)
+            self.auto_bubble_btn.blockSignals(was_auto_blocked)
+        if self.bubble_now_btn is not None:
+            self.bubble_now_btn.setEnabled(self.map_widget is not None)
+        if self.bubble is not None:
+            self.bubble.set_live(is_live)
+        self.build_index_btn.setVisible(is_missing or is_building)
+        self.build_index_btn.setEnabled(is_missing and not is_building)
+
+        if is_live:
+            badge_text = "LIVE"
+            badge_style = "background:#14532d;color:#86efac;border:1px solid #22c55e;border-radius:6px;padding:2px 7px;font-size:10px;font-weight:700;"
+        elif is_ready:
+            badge_text = "SẴN SÀNG"
+            badge_style = "background:#174b55;color:#e2fbff;border:1px solid #267582;border-radius:6px;padding:2px 7px;font-size:10px;font-weight:700;"
+        elif is_building:
+            badge_text = "ĐANG TẠO"
+            badge_style = "background:#422006;color:#fde047;border:1px solid #ca8a04;border-radius:6px;padding:2px 7px;font-size:10px;font-weight:700;"
+        elif is_missing:
+            badge_text = "THIẾU INDEX"
+            badge_style = "background:#451a03;color:#fdba74;border:1px solid #ea580c;border-radius:6px;padding:2px 7px;font-size:10px;font-weight:700;"
+        elif self._locator_state == "error":
+            badge_text = "LỖI"
+            badge_style = "background:#450a0a;color:#fca5a5;border:1px solid #dc2626;border-radius:6px;padding:2px 7px;font-size:10px;font-weight:700;"
+        else:
+            badge_text = "ĐANG NẠP"
+            badge_style = ""
+
+        self.locator_badge.setText(badge_text)
+        self.locator_badge.setStyleSheet(badge_style)
+        self.locator_info_label.setText(self._locator_status_text)
+
+    @Slot(object, str)
+    def _on_locator_ready(self, locator, index_dir):
+        self.locator = locator
+        self.locator_index_dir = index_dir
+        self._locator_state = "ready"
+        self._locator_status_text = (
+            f"Sẵn sàng ({len(locator.pts):,} keypoints) · Ctrl+V hoặc [L] để theo dõi"
+        )
+        print(f"✅ Locator ready: {len(locator.pts):,} keypoints ({index_dir})")
+        self._sync_locator_ui()
+
+    @Slot()
+    def _on_locator_missing(self):
+        self.locator = None
+        self._locator_state = "missing"
+        self._locator_status_text = (
+            "Chưa có SIFT+FLANN index. Bấm 'Tạo index từ tile cache' hoặc truyền --index-dir."
+        )
+        self._sync_locator_ui()
+
+    @Slot(str)
+    def _on_locator_failed(self, err):
+        self.locator = None
+        self._locator_state = "error"
+        self._locator_status_text = f"Lỗi locator: {err}"
+        print(f"❌ Locator fail: {err}")
+        self._sync_locator_ui()
+
+    def _start_build_index(self):
+        if not LOCATOR_AVAILABLE or (self._index_build_worker is not None and self._index_build_worker.isRunning()):
+            return
+        self._locator_state = "building"
+        self._locator_status_text = "Đang khởi tạo index từ tile cache..."
+        self._sync_locator_ui()
+        self._index_build_worker = IndexBuildWorker(TILE_CACHE_DIR, DEFAULT_CACHE_INDEX_DIR)
+        self._index_build_worker.progress.connect(self._on_build_index_progress)
+        self._index_build_worker.done.connect(self._on_build_index_done)
+        self._index_build_worker.failed.connect(self._on_locator_failed)
+        self._index_build_worker.start()
+
+    @Slot(str)
+    def _on_build_index_progress(self, msg):
+        self._locator_status_text = msg
+        self._sync_locator_ui()
+
+    @Slot(str)
+    def _on_build_index_done(self, out_dir):
+        self.explicit_index_dir = out_dir
+        self._start_locator_init()
+
+    def _apply_locate_result(self, res, source_label, center_on_player=False, ensure_min_zoom=None):
+        if self.map_widget is None or res is None:
+            return
+        map_x, map_y = locator_z0_to_map_xy(
+            res["x_z0"], res["y_z0"], self.map_widget.origin
+        )
+        self.map_widget.set_player_location(
+            map_x,
+            map_y,
+            footprint_r=res.get("footprint_radius_z0", 0.0),
+            meta=res,
+            center_on_player=center_on_player,
+            ensure_min_zoom=ensure_min_zoom,
+        )
+        self._locator_status_text = (
+            f"Pos: ({map_x:.0f}, {map_y:.0f}) · {res['elapsed_ms']:.1f} ms · "
+            f"{res['inliers']} inliers [{res['stage']}] · {source_label}"
+        )
+        self._sync_locator_ui()
+
+    def toggle_live_tracking(self, checked=None):
+        if self.locator is None:
+            self._sync_locator_ui()
+            return
+        is_running = self._live_worker is not None and self._live_worker.isRunning()
+        target = (not is_running) if checked is None else bool(checked)
+
+        if target and not is_running:
+            self._live_worker = LiveTrackWorker(self.locator, interval_ms=250)
+            self._live_worker.located.connect(self._on_live_located)
+            self._live_worker.status.connect(self._on_live_status)
+            self._live_worker.finished.connect(self._on_live_finished)
+            self._live_worker.start()
+            self._locator_status_text = "Đang dò minimap trên màn hình..."
+        elif not target and is_running:
+            self._live_worker.requestInterruption()
+            self._live_worker.wait(1200)
+            self._locator_status_text = "Đã dừng theo dõi live."
+        self._sync_locator_ui()
+
+    @Slot(dict, str)
+    def _on_live_located(self, res, source_label):
+        self._apply_locate_result(res, source_label, center_on_player=False)
+
+    @Slot(str)
+    def _on_live_status(self, msg):
+        self._locator_status_text = msg
+        self._sync_locator_ui()
+
+    @Slot()
+    def _on_live_finished(self):
+        self._sync_locator_ui()
+
+    def toggle_follow_player(self, checked=None):
+        if self.map_widget is None:
+            return
+        target = (not self.map_widget.follow_player) if checked is None else bool(checked)
+        self.map_widget.set_follow_player(target)
+        self.save_settings()
+        self._sync_locator_ui()
+
+    @Slot(bool)
+    def _on_follow_changed(self, enabled):
+        self.settings["follow_player"] = bool(enabled)
+        self._sync_locator_ui()
+
+    def _focus_player_clicked(self):
+        if self.map_widget is not None:
+            self.map_widget.focus_player()
+
+    def _pick_and_locate_image(self):
+        if self.locator is None:
+            return
+        self._suppress_auto_bubble = True
+        try:
+            file_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Chọn ảnh chụp màn hình hoặc minimap",
+                "",
+                "Hình ảnh (*.png *.jpg *.jpeg *.webp *.bmp);;Tất cả (*.*)",
+            )
+        finally:
+            QTimer.singleShot(250, self._clear_auto_bubble_suppress)
+        if not file_path:
+            return
+        img_bgr = read_image_unicode(file_path)
+        if img_bgr is None:
+            self._locator_status_text = "Không đọc được tệp ảnh đã chọn."
+            self._sync_locator_ui()
+            return
+        self._start_single_locate(img_bgr, Path(file_path).name)
+
+    def _clear_auto_bubble_suppress(self):
+        self._suppress_auto_bubble = False
+
+    # ---------- Floating Bubble Mode ----------
+    def _clamp_bubble_pos(self, x, y, size):
+        screens = QGuiApplication.screens()
+        if not screens:
+            return int(x), int(y)
+        for scr in screens:
+            g = scr.availableGeometry()
+            if (x + size > g.left() + 30 and x < g.right() - 30
+                    and y + size > g.top() + 30 and y < g.bottom() - 30):
+                return int(x), int(y)
+        primary = QGuiApplication.primaryScreen()
+        g = primary.availableGeometry() if primary is not None else screens[0].availableGeometry()
+        cx = max(g.left(), min(g.right() - size, int(x)))
+        cy = max(g.top(), min(g.bottom() - size, int(y)))
+        return cx, cy
+
+    def _ensure_bubble(self):
+        if self.bubble is not None or self.map_widget is None:
+            return self.bubble
+        bubble = MapBubbleWidget(self.map_widget, diameter=self.bubble_size)
+        bubble.restore_requested.connect(self.restore_from_bubble)
+        bubble.moved.connect(self._on_bubble_moved)
+        bubble.size_changed.connect(self._on_bubble_size_changed)
+        bubble.toggle_live_requested.connect(lambda: self.toggle_live_tracking())
+        bubble.disable_auto_bubble_requested.connect(self._disable_auto_bubble_from_menu)
+        bubble.quit_requested.connect(self._quit_from_bubble)
+
+        saved_pos = self.settings.get("bubble_pos")
+        if (isinstance(saved_pos, list) and len(saved_pos) == 2
+                and all(isinstance(v, (int, float)) for v in saved_pos)):
+            bx, by = self._clamp_bubble_pos(saved_pos[0], saved_pos[1], self.bubble_size)
+        else:
+            primary = QGuiApplication.primaryScreen()
+            if primary is not None:
+                g = primary.availableGeometry()
+                bx = g.right() - self.bubble_size - 24
+                by = g.top() + 24
+            else:
+                bx, by = 100, 100
+        bubble.move(bx, by)
+        self.bubble = bubble
+        self.map_widget.bubble_overlay = bubble
+        is_live = self._live_worker is not None and self._live_worker.isRunning()
+        bubble.set_live(is_live)
+        return bubble
+
+    def enter_bubble_mode(self):
+        if self.map_widget is None or self._is_closing:
+            return
+        if self.isVisible() and not self.isMinimized():
+            self.save_settings()
+        bubble = self._ensure_bubble()
+        if bubble is None:
+            return
+        is_live = self._live_worker is not None and self._live_worker.isRunning()
+        bubble.set_live(is_live)
+        bubble.show()
+        bubble.raise_()
+        bubble.update()
+        if self.isVisible():
+            self.hide()
+
+    def restore_from_bubble(self):
+        self._suppress_auto_bubble = True
+        if self.bubble is not None:
+            self.bubble.hide()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self.map_widget is not None:
+            self.map_widget.setFocus()
+        QTimer.singleShot(250, self._clear_auto_bubble_suppress)
+
+    def toggle_auto_bubble(self, checked=None):
+        target = (not self.auto_bubble_enabled) if checked is None else bool(checked)
+        self.auto_bubble_enabled = target
+        self.save_settings()
+        self._sync_locator_ui()
+
+    def _disable_auto_bubble_from_menu(self):
+        self.auto_bubble_enabled = False
+        self.save_settings()
+        self._sync_locator_ui()
+        self.restore_from_bubble()
+
+    @Slot(int, int)
+    def _on_bubble_moved(self, x, y):
+        self.settings["bubble_pos"] = [int(x), int(y)]
+        save_user_settings(self.settings)
+
+    @Slot(int)
+    def _on_bubble_size_changed(self, size):
+        self.bubble_size = int(size)
+        self.settings["bubble_size"] = self.bubble_size
+        save_user_settings(self.settings)
+
+    def _quit_from_bubble(self):
+        self.close()
+
+    @Slot(Qt.ApplicationState)
+    def _on_app_state_changed(self, state):
+        if state == Qt.ApplicationActive:
+            return
+        if (self.auto_bubble_enabled
+                and self.map_widget is not None
+                and self.isVisible()
+                and not self._suppress_auto_bubble
+                and not self._is_closing
+                and QApplication.activeModalWidget() is None):
+            self.enter_bubble_mode()
+
+    def changeEvent(self, event):
+        if (event.type() == QEvent.WindowStateChange
+                and self.isMinimized()
+                and self.auto_bubble_enabled
+                and self.map_widget is not None
+                and not self._suppress_auto_bubble
+                and not self._is_closing):
+            QTimer.singleShot(0, self.enter_bubble_mode)
+        super().changeEvent(event)
+
+    def _handle_paste_shortcut(self):
+        clipboard = QGuiApplication.clipboard()
+        mime = clipboard.mimeData() if clipboard is not None else None
+        if mime is not None and mime.hasImage():
+            self._locate_from_clipboard()
+            return
+        focus_w = QApplication.focusWidget()
+        if isinstance(focus_w, QLineEdit):
+            focus_w.paste()
+
+    def _locate_from_clipboard(self):
+        if self.locator is None:
+            return
+        qimg = QGuiApplication.clipboard().image()
+        img_bgr = qimage_to_bgr(qimg)
+        if img_bgr is None:
+            self._locator_status_text = "Clipboard không chứa ảnh hợp lệ."
+            self._sync_locator_ui()
+            return
+        self._start_single_locate(img_bgr, "Clipboard")
+
+    def _start_single_locate(self, img_bgr, source_label):
+        if self.locator is None:
+            return
+        if self._single_locate_worker is not None and self._single_locate_worker.isRunning():
+            return
+        self._locator_status_text = f"Đang định vị từ {source_label}..."
+        self._sync_locator_ui()
+        self._single_locate_worker = SingleLocateWorker(self.locator, img_bgr, source_label)
+        self._single_locate_worker.finished_locate.connect(self._on_single_locate_done)
+        self._single_locate_worker.failed.connect(self._on_single_locate_failed)
+        self._single_locate_worker.start()
+
+    @Slot(object, str)
+    def _on_single_locate_done(self, res, source_label):
+        if res is None:
+            self._locator_status_text = f"Không tìm thấy vị trí khớp trên bản đồ ({source_label})."
+            self._sync_locator_ui()
+            return
+        self._apply_locate_result(
+            res,
+            source_label,
+            center_on_player=True,
+            ensure_min_zoom=-1.5,
+        )
+
+    @Slot(str)
+    def _on_single_locate_failed(self, err):
+        self._locator_status_text = f"Lỗi định vị ảnh: {err}"
+        self._sync_locator_ui()
 
     def _on_icon_filter_toggled(self, label_id, checked):
         if checked:
@@ -1771,10 +2888,13 @@ def main():
     parser = argparse.ArgumentParser(description="Teyvat Interactive Map Viewer")
     parser.add_argument("--no-cache", action="store_true",
                         help="Bỏ qua cache anchors và tải lại")
+    parser.add_argument("--index-dir", default=None,
+                        help="Thư mục chứa SIFT+FLANN index cho định vị minimap")
     args = parser.parse_args()
 
     app = QApplication(sys.argv)
-    w = MapWindow(force_refresh=args.no_cache)
+    app.setQuitOnLastWindowClosed(False)
+    w = MapWindow(force_refresh=args.no_cache, index_dir=args.index_dir)
     w.show()
     sys.exit(app.exec())
 

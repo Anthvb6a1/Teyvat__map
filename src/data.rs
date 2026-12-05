@@ -1,7 +1,8 @@
 use crate::config::{
-    anchors_cache_path, tile_cache_dir, underground_marker_path, API_ANCHORS, API_INFO,
-    CACHE_TTL_SECS, FALLBACK_MAX_Z, FALLBACK_MIN_Z, FALLBACK_TOTAL, FALLBACK_VERSION, MAP_ID,
-    REFERER, TILE_BASE_FMT_PREFIX, TILE_FORMAT, UNDERGROUND_MARKER_URL, USER_AGENT,
+    anchors_cache_path, point_images_cache_dir, tile_cache_dir, underground_marker_path,
+    API_ANCHORS, API_INFO, API_POINT_INFO, CACHE_TTL_SECS, FALLBACK_MAX_Z, FALLBACK_MIN_Z,
+    FALLBACK_TOTAL, FALLBACK_VERSION, MAP_ID, REFERER, TILE_BASE_FMT_PREFIX, TILE_FORMAT,
+    UNDERGROUND_MARKER_URL, USER_AGENT,
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, ColorImage};
@@ -54,6 +55,178 @@ pub struct Marker {
     pub area_id: i64,
     pub underground: bool,
     pub floor_id: Option<String>,
+    pub elevation: Option<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PointInfo {
+    #[allow(dead_code)]
+    pub point_id: i64,
+    pub content: String,
+    pub img_url: String,
+    pub last_update_time: String,
+    pub elevation: Option<u8>,
+}
+
+pub fn point_info_url(point_id: i64) -> String {
+    format!("{API_POINT_INFO}?map_id={MAP_ID}&point_id={point_id}&app_sn=ys_obc&lang=vi-vn")
+}
+
+pub fn elevation_label(code: u8) -> Option<&'static str> {
+    match code {
+        65 => Some("Thấp"),
+        66 => Some("Trung bình"),
+        67 => Some("Cao"),
+        _ => None,
+    }
+}
+
+pub fn sanitize_point_content(raw: &str) -> String {
+    let normalized = raw
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("</p>", "\n")
+        .replace("<p>", "");
+    let mut out = String::with_capacity(normalized.len());
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn fetch_point_info(point_id: i64) -> Result<PointInfo, String> {
+    let client = build_http_client();
+    let url = point_info_url(point_id);
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("Lỗi mạng: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let json: Value = resp.json().map_err(|e| format!("Lỗi JSON: {e}"))?;
+    let retcode = json.get("retcode").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if retcode != 0 {
+        let msg = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("API lỗi");
+        return Err(format!("API retcode {retcode}: {msg}"));
+    }
+    let data = json
+        .get("data")
+        .ok_or_else(|| "Thiếu trường data".to_string())?;
+    let info = data
+        .get("info")
+        .ok_or_else(|| "Thiếu trường data.info".to_string())?;
+
+    let raw_content = info.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let content = sanitize_point_content(raw_content);
+    let img_url = info
+        .get("img")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let last_update = data
+        .get("last_update_time")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| info.get("ctime").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let elevation = info
+        .get("ext_attrs")
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<HashMap<String, Value>>(s).ok())
+        .and_then(|m| m.get("6").and_then(|v| v.as_u64()))
+        .map(|v| v as u8);
+
+    Ok(PointInfo {
+        point_id,
+        content,
+        img_url,
+        last_update_time: last_update,
+        elevation,
+    })
+}
+
+fn point_image_cache_path(url: &str) -> Option<PathBuf> {
+    let clean = url.split('?').next().unwrap_or(url);
+    let fname = clean.rsplit('/').next()?.trim();
+    if fname.is_empty() {
+        return None;
+    }
+    let safe: String = fname
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(point_images_cache_dir().join(safe))
+}
+
+fn decode_point_image_bytes(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let max_dim = 1280u32;
+    let img = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+pub fn fetch_or_load_point_image(url: &str) -> Result<ColorImage, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL ảnh rỗng".to_string());
+    }
+    let cache_path = point_image_cache_path(trimmed);
+    if let Some(ref p) = cache_path {
+        if p.is_file() {
+            if let Ok(bytes) = std::fs::read(p) {
+                if let Some(ci) = decode_point_image_bytes(&bytes) {
+                    return Ok(ci);
+                }
+            }
+        }
+    }
+
+    let client = build_http_client();
+    let resp = client
+        .get(trimmed)
+        .send()
+        .map_err(|e| format!("Lỗi tải ảnh: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP ảnh {}", resp.status()));
+    }
+    let bytes = resp.bytes().map_err(|e| format!("Lỗi đọc ảnh: {e}"))?;
+    let ci = decode_point_image_bytes(&bytes)
+        .ok_or_else(|| "Không giải mã được định dạng ảnh".to_string())?;
+    if let Some(ref p) = cache_path {
+        write_atomic(p, &bytes);
+    }
+    Ok(ci)
 }
 
 /// Maps `spot_kinds.json` `area_id` values to human-readable region names.
@@ -461,6 +634,10 @@ pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, Lab
                 _ => false,
             };
             let underground = ug_flag || point_group.is_some();
+            let elevation = ext_attrs
+                .and_then(|m| m.get("6"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u8);
 
             markers.push(Marker {
                 id,
@@ -470,6 +647,7 @@ pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, Lab
                 area_id,
                 underground,
                 floor_id,
+                elevation,
             });
         }
     }
@@ -743,6 +921,22 @@ mod tests {
                 Some(999),
                 None,
             ]
+        );
+    }
+
+    #[test]
+    fn point_info_helpers_format_url_elevation_and_content() {
+        assert_eq!(
+            point_info_url(163),
+            "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/point/info?map_id=2&point_id=163&app_sn=ys_obc&lang=vi-vn"
+        );
+        assert_eq!(elevation_label(65), Some("Thấp"));
+        assert_eq!(elevation_label(66), Some("Trung bình"));
+        assert_eq!(elevation_label(67), Some("Cao"));
+        assert_eq!(elevation_label(99), None);
+        assert_eq!(
+            sanitize_point_content("<p>Dòng 1<br/>Dòng 2</p><p><b>Dòng 3</b></p>"),
+            "Dòng 1\nDòng 2\nDòng 3"
         );
     }
 }

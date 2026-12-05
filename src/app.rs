@@ -10,10 +10,10 @@ use crate::config::{
     UNDERGROUND_MARKER_ICON_CENTER_Y, UNDERGROUND_MARKER_ICON_SCALE,
 };
 use crate::data::{
-    area_name, area_sort_key, fetch_anchors, fetch_map_meta, load_color_image_from_path,
-    load_or_fetch_underground_marker, load_spot_kinds, parent_category_name,
-    parent_category_sort_key, Anchor, AssetResult, AssetWorkerPool, LabelInfo, MapMeta, Marker,
-    MarkerIndex,
+    area_name, area_sort_key, fetch_anchors, fetch_map_meta, fetch_or_load_point_image,
+    fetch_point_info, load_color_image_from_path, load_or_fetch_underground_marker,
+    load_spot_kinds, parent_category_name, parent_category_sort_key, point_info_url, Anchor,
+    AssetResult, AssetWorkerPool, LabelInfo, MapMeta, Marker, MarkerIndex, PointInfo,
 };
 use crate::locator::{
     build_index_from_tiles, collect_leaf_anchor_boxes, locator_z0_to_map_xy, mat_from_bgr_bytes,
@@ -21,7 +21,8 @@ use crate::locator::{
 };
 use crate::theme;
 use crate::ui_overlay::{
-    draw_genshin_tooltip, draw_map_overlays, paint_genshin_anchor, MapOverlayState,
+    draw_genshin_tooltip, draw_map_overlays, draw_marker_detail_popup, draw_point_image_lightbox,
+    paint_genshin_anchor, LightboxAction, MapOverlayState, MarkerDetailState, MarkerPopupAction,
     MarkerTooltipInfo, OverlayAction,
 };
 use crate::ui_sidebar::{
@@ -30,10 +31,11 @@ use crate::ui_sidebar::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Key, Pos2, Rect, Sense, Stroke, TextureHandle,
-    TextureOptions, Vec2, ViewportCommand,
+    self, Color32, ColorImage, CornerRadius, CursorIcon, Key, Pos2, Rect, Sense, Stroke,
+    TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use image::{imageops::FilterType, Rgba, RgbaImage};
+use lru::LruCache;
 use opencv::prelude::MatTraitConst;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -70,6 +72,17 @@ enum LocatorState {
     Missing,
     Building,
     Error,
+}
+
+enum PointDetailEvent {
+    InfoLoaded {
+        point_id: i64,
+        result: Result<PointInfo, String>,
+    },
+    ImageLoaded {
+        url: String,
+        result: Result<ColorImage, String>,
+    },
 }
 
 fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> [u8; 3] {
@@ -266,8 +279,22 @@ pub struct TeyvatMapApp {
     show_markers: bool,
     show_underground: bool,
     show_anchors: bool,
+    show_pinned_markers: bool,
+    pinned_marker_ids: HashSet<i64>,
     hovered_marker_idx: Option<usize>,
+    selected_marker_idx: Option<usize>,
+    selected_marker_id: Option<i64>,
+    lightbox_open: bool,
     visible_marker_count: usize,
+
+    point_info_cache: HashMap<i64, PointInfo>,
+    point_info_loading: HashSet<i64>,
+    point_info_errors: HashMap<i64, String>,
+    point_image_textures: LruCache<String, TextureHandle>,
+    point_image_loading: HashSet<String>,
+    point_image_errors: HashMap<String, String>,
+    point_detail_tx: Sender<PointDetailEvent>,
+    point_detail_rx: Receiver<PointDetailEvent>,
 
     markers: Vec<Marker>,
     marker_index: Option<MarkerIndex>,
@@ -362,10 +389,13 @@ impl TeyvatMapApp {
             .map(|ci| color_image_to_rgba(&ci))
             .unwrap_or_else(|| make_fallback_dot(1, 48));
 
+        let pinned_set: HashSet<i64> = settings.pinned_marker_ids.iter().copied().collect();
         let mut shared_view =
             SharedMapView::new(settings.bubble_size, settings.bubble_pos, scan_hz);
         shared_view.show_markers = settings.show_markers;
         shared_view.show_underground = settings.show_underground;
+        shared_view.show_pinned_markers = settings.show_pinned_markers;
+        shared_view.pinned_marker_ids = pinned_set.clone();
         shared_view.marker_pin_aspect = pin_rgba.width() as f32 / pin_rgba.height().max(1) as f32;
         let shared = Arc::new(Mutex::new(shared_view));
 
@@ -373,6 +403,8 @@ impl TeyvatMapApp {
         let (live_tx, live_rx) = crossbeam_channel::unbounded::<TrackerEvent>();
         let (icon_preload_tx, icon_preload_rx) =
             crossbeam_channel::unbounded::<(i64, ColorImage, RgbaImage)>();
+        let (point_detail_tx, point_detail_rx) =
+            crossbeam_channel::unbounded::<PointDetailEvent>();
         let assets = AssetWorkerPool::start(cc.egui_ctx.clone(), 6);
 
         // Spawn startup background tasks
@@ -421,6 +453,8 @@ impl TeyvatMapApp {
             show_markers: settings.show_markers,
             show_underground: settings.show_underground,
             show_anchors: settings.show_anchors,
+            show_pinned_markers: settings.show_pinned_markers,
+            pinned_marker_ids: pinned_set,
             follow_player: settings.follow_player,
             filter_search: settings.filter_search.clone(),
             sidebar_open: settings.sidebar_open,
@@ -440,7 +474,18 @@ impl TeyvatMapApp {
             max_zoom_ui: 4.0,
             center,
             hovered_marker_idx: None,
+            selected_marker_idx: None,
+            selected_marker_id: None,
+            lightbox_open: false,
             visible_marker_count: 0,
+            point_info_cache: HashMap::new(),
+            point_info_loading: HashSet::new(),
+            point_info_errors: HashMap::new(),
+            point_image_textures: LruCache::new(std::num::NonZeroUsize::new(48).unwrap()),
+            point_image_loading: HashSet::new(),
+            point_image_errors: HashMap::new(),
+            point_detail_tx,
+            point_detail_rx,
             markers: Vec::new(),
             marker_index: None,
             label_map: HashMap::new(),
@@ -552,6 +597,10 @@ impl TeyvatMapApp {
         self.settings.filter_search = self.filter_search.clone();
         self.settings.sidebar_open = self.sidebar_open;
         self.settings.show_debug_hud = self.show_debug_hud;
+        self.settings.show_pinned_markers = self.show_pinned_markers;
+        let mut pinned_vec: Vec<i64> = self.pinned_marker_ids.iter().copied().collect();
+        pinned_vec.sort_unstable();
+        self.settings.pinned_marker_ids = pinned_vec;
         let mut vis: Vec<i64> = self.visible_label_ids.iter().copied().collect();
         vis.sort_unstable();
         self.settings.visible_label_ids = Some(vis);
@@ -648,6 +697,13 @@ impl TeyvatMapApp {
                     }
                     let idx = MarkerIndex::new(&self.markers, 500.0);
                     self.marker_index = Some(MarkerIndex::new(&self.markers, 500.0));
+                    if let Some(sel_id) = self.selected_marker_id {
+                        self.selected_marker_idx = self.markers.iter().position(|m| m.id == sel_id);
+                        if self.selected_marker_idx.is_none() {
+                            self.selected_marker_id = None;
+                            self.lightbox_open = false;
+                        }
+                    }
                     self.rebuild_filter_groups();
 
                     // Offload local icon decoding & downscaling (max 64px) to a background thread
@@ -934,11 +990,149 @@ impl TeyvatMapApp {
             }
         }
 
+        // Drain point detail / point image results
+        while let Ok(ev) = self.point_detail_rx.try_recv() {
+            match ev {
+                PointDetailEvent::InfoLoaded { point_id, result } => {
+                    self.point_info_loading.remove(&point_id);
+                    match result {
+                        Ok(info) => {
+                            if !info.img_url.is_empty() {
+                                self.request_point_image(&info.img_url, ctx, false);
+                            }
+                            self.point_info_errors.remove(&point_id);
+                            self.point_info_cache.insert(point_id, info);
+                        }
+                        Err(err) => {
+                            self.point_info_errors.insert(point_id, err);
+                        }
+                    }
+                }
+                PointDetailEvent::ImageLoaded { url, result } => {
+                    self.point_image_loading.remove(&url);
+                    match result {
+                        Ok(ci) => {
+                            let tex = ctx.load_texture(
+                                format!("pt_img_{url}"),
+                                ci,
+                                TextureOptions::LINEAR,
+                            );
+                            self.point_image_textures.put(url.clone(), tex);
+                            self.point_image_errors.remove(&url);
+                        }
+                        Err(err) => {
+                            self.point_image_errors.insert(url, err);
+                        }
+                    }
+                }
+            }
+        }
+
         if self.last_retry_clear.elapsed() >= Duration::from_secs(30) {
             self.assets.failed_tiles.clear();
             self.assets.failed_icons.clear();
             self.last_retry_clear = Instant::now();
         }
+    }
+
+    fn sync_pinned_to_shared(&self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.show_pinned_markers = self.show_pinned_markers;
+            st.pinned_marker_ids = self.pinned_marker_ids.clone();
+        }
+    }
+
+    fn toggle_show_pinned_markers(&mut self, ctx: &egui::Context) {
+        self.show_pinned_markers = !self.show_pinned_markers;
+        if !self.show_pinned_markers {
+            if let Some(sel_id) = self.selected_marker_id {
+                if self.pinned_marker_ids.contains(&sel_id) {
+                    self.clear_selected_marker();
+                }
+            }
+        }
+        self.sync_pinned_to_shared();
+        self.save_current_settings(ctx);
+    }
+
+    fn toggle_pin_marker(&mut self, marker_id: i64, ctx: &egui::Context) {
+        if !self.pinned_marker_ids.remove(&marker_id) {
+            self.pinned_marker_ids.insert(marker_id);
+        }
+        if !self.show_pinned_markers && self.pinned_marker_ids.contains(&marker_id) {
+            self.clear_selected_marker();
+        }
+        self.sync_pinned_to_shared();
+        self.save_current_settings(ctx);
+    }
+
+    fn request_point_info(&mut self, point_id: i64, ctx: &egui::Context, force: bool) {
+        if !force {
+            if let Some(existing) = self.point_info_cache.get(&point_id) {
+                let url = existing.img_url.clone();
+                if !url.is_empty() {
+                    self.request_point_image(&url, ctx, false);
+                }
+                return;
+            }
+        }
+        if self.point_info_loading.contains(&point_id) {
+            return;
+        }
+        if force {
+            self.point_info_cache.remove(&point_id);
+            self.point_info_errors.remove(&point_id);
+        }
+        self.point_info_loading.insert(point_id);
+        let tx = self.point_detail_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let result = fetch_point_info(point_id);
+            let _ = tx.send(PointDetailEvent::InfoLoaded { point_id, result });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn request_point_image(&mut self, url: &str, ctx: &egui::Context, force: bool) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !force && self.point_image_textures.contains(trimmed) {
+            return;
+        }
+        if self.point_image_loading.contains(trimmed) {
+            return;
+        }
+        let url_owned = trimmed.to_string();
+        if force {
+            self.point_image_errors.remove(&url_owned);
+        }
+        self.point_image_loading.insert(url_owned.clone());
+        let tx = self.point_detail_tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let result = fetch_or_load_point_image(&url_owned);
+            let _ = tx.send(PointDetailEvent::ImageLoaded {
+                url: url_owned,
+                result,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn select_marker(&mut self, idx: usize, ctx: &egui::Context) {
+        let point_id = self.markers[idx].id;
+        self.selected_marker_idx = Some(idx);
+        self.selected_marker_id = Some(point_id);
+        self.lightbox_open = false;
+        self.request_point_info(point_id, ctx, false);
+    }
+
+    fn clear_selected_marker(&mut self) {
+        self.selected_marker_idx = None;
+        self.selected_marker_id = None;
+        self.lightbox_open = false;
     }
 
     fn sync_locator_anchors(&self) {
@@ -1374,6 +1568,8 @@ impl TeyvatMapApp {
                 visible_markers_count,
                 selected_labels_count,
                 total_labels_count,
+                show_pinned_markers: self.show_pinned_markers,
+                pinned_markers_count: self.pinned_marker_ids.len(),
                 area_items: &self.area_items,
                 visible_area_ids: &self.visible_area_ids,
                 filter_groups: &self.filter_groups,
@@ -1480,6 +1676,9 @@ impl TeyvatMapApp {
                         }
                         self.save_current_settings(ctx);
                     }
+                }
+                SidebarAction::TogglePinnedMarkers => {
+                    self.toggle_show_pinned_markers(ctx);
                 }
                 SidebarAction::SearchChanged => {
                     self.settings.filter_search = self.filter_search.clone();
@@ -1590,6 +1789,8 @@ impl TeyvatMapApp {
                         }
                     });
 
+                    let toggle_pinned = ctx.input(|i| i.key_pressed(Key::P));
+                    let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
                     let toggle_live = ctx.input(|i| i.key_pressed(Key::L));
                     let toggle_follow = ctx.input(|i| i.key_pressed(Key::F));
                     let enter_bubble = ctx.input(|i| i.key_pressed(Key::B));
@@ -1597,12 +1798,22 @@ impl TeyvatMapApp {
                     let paste_pressed =
                         ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V));
 
+                    if esc_pressed {
+                        if self.lightbox_open {
+                            self.lightbox_open = false;
+                        } else if self.selected_marker_id.is_some() {
+                            self.clear_selected_marker();
+                        }
+                    }
                     if save_needed {
                         if let Ok(mut st) = self.shared.lock() {
                             st.show_markers = self.show_markers;
                             st.show_underground = self.show_underground;
                         }
                         self.save_current_settings(ctx);
+                    }
+                    if toggle_pinned {
+                        self.toggle_show_pinned_markers(ctx);
                     }
                     if toggle_live {
                         self.toggle_live_tracking(ctx);
@@ -1722,10 +1933,17 @@ impl TeyvatMapApp {
                 // Render markers
                 let mut hover_idx: Option<usize> = None;
                 let mut hover_geometry: Option<(Pos2, f32)> = None;
+                let mut click_hit_idx: Option<usize> = None;
+                let canvas_clicked = !block_canvas_pointer && resp.clicked();
                 let hover_pos = if block_canvas_pointer {
                     None
                 } else {
                     ctx.input(|i| i.pointer.hover_pos())
+                };
+                let click_pos = if canvas_clicked {
+                    resp.interact_pointer_pos().or(hover_pos)
+                } else {
+                    None
                 };
                 if self.show_markers {
                     let mut indices = Vec::new();
@@ -1742,6 +1960,9 @@ impl TeyvatMapApp {
                             continue;
                         }
                         if !self.visible_area_ids.contains(&m.area_id) {
+                            continue;
+                        }
+                        if !self.show_pinned_markers && self.pinned_marker_ids.contains(&m.id) {
                             continue;
                         }
                         filtered_indices.push(idx);
@@ -1769,11 +1990,12 @@ impl TeyvatMapApp {
                     let icon_sz_i = icon_size as i32;
                     let should_render_markers = filtered_indices.len() <= 8000;
                     let mut best_d2 = f32::INFINITY;
+                    let mut best_click_d2 = f32::INFINITY;
 
                     for idx in filtered_indices {
-                        let (lid, mx, my, ug) = {
+                        let (mid, lid, mx, my, ug) = {
                             let m = &self.markers[idx];
-                            (m.label_id, m.x, m.y, m.underground)
+                            (m.id, m.label_id, m.x, m.y, m.underground)
                         };
                         let sx = rect.left() + ((mx - left) * s) as f32;
                         let sy = rect.top() + ((my - top) * s) as f32;
@@ -1815,6 +2037,21 @@ impl TeyvatMapApp {
                                 hover_geometry = Some((icon_center, icon_radius));
                             }
                         }
+                        if let Some(cp) = click_pos {
+                            let click_r = icon_radius.max(10.0);
+                            let d2 = (icon_center.x - cp.x).powi(2)
+                                + (icon_center.y - cp.y).powi(2);
+                            if d2 <= click_r * click_r && d2 < best_click_d2 {
+                                best_click_d2 = d2;
+                                click_hit_idx = Some(idx);
+                            }
+                        }
+                        let is_pinned = self.pinned_marker_ids.contains(&mid);
+                        let marker_tint = if is_pinned {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                        } else {
+                            Color32::WHITE
+                        };
                         if let Some(tex) = tex {
                             let sz = tex.resolution_vec2();
                             let tip_y = if ug { 1.0 } else { MARKER_PIN_TIP_Y };
@@ -1822,13 +2059,35 @@ impl TeyvatMapApp {
                                 Pos2::new(sx - sz.x * 0.5, sy - sz.y * tip_y),
                                 sz,
                             );
-                            painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
+                            painter.image(tex.id(), m_rect, full_uv, marker_tint);
+                        }
+                        if self.selected_marker_id == Some(mid) && in_render_bounds {
+                            painter.circle_stroke(
+                                icon_center,
+                                icon_radius + 1.5,
+                                Stroke::new(4.0, Color32::from_rgba_unmultiplied(16, 18, 26, 225)),
+                            );
+                            painter.circle_stroke(
+                                icon_center,
+                                icon_radius + 1.5,
+                                Stroke::new(2.4, theme::GOLD_BRIGHT),
+                            );
                         }
                     }
                 } else {
                     self.visible_marker_count = 0;
                 }
                 self.hovered_marker_idx = hover_idx;
+                if hover_idx.is_some() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if canvas_clicked {
+                    if let Some(hit_idx) = click_hit_idx {
+                        self.select_marker(hit_idx, ctx);
+                    } else {
+                        self.clear_selected_marker();
+                    }
+                }
 
                 // Render camera FOV cone + player beacon + yellow footprint ring
                 let (player_draw, cached_tiles) = self
@@ -1933,6 +2192,8 @@ impl TeyvatMapApp {
                         show_markers: self.show_markers,
                         show_underground: self.show_underground,
                         show_anchors: self.show_anchors,
+                        show_pinned_markers: self.show_pinned_markers,
+                        pinned_markers_count: self.pinned_marker_ids.len(),
                         is_live,
                         locator_ready,
                         player_pos,
@@ -1947,38 +2208,133 @@ impl TeyvatMapApp {
                     self.hovered_marker_idx = None;
                 } else if let Some(idx) = self.hovered_marker_idx {
                     let m = &self.markers[idx];
-                    let sx = rect.left() + ((m.x - left) * s) as f32;
-                    let sy = rect.top() + ((m.y - top) * s) as f32;
-                    if let Some((center, radius)) = hover_geometry {
-                        painter.circle_stroke(
-                            center,
-                            radius,
-                            Stroke::new(3.6, Color32::from_rgba_unmultiplied(16, 18, 26, 220)),
+                    if self.selected_marker_id != Some(m.id) && !self.lightbox_open {
+                        let sx = rect.left() + ((m.x - left) * s) as f32;
+                        let sy = rect.top() + ((m.y - top) * s) as f32;
+                        if let Some((center, radius)) = hover_geometry {
+                            painter.circle_stroke(
+                                center,
+                                radius,
+                                Stroke::new(3.6, Color32::from_rgba_unmultiplied(16, 18, 26, 220)),
+                            );
+                            painter.circle_stroke(center, radius, Stroke::new(2.2, theme::GOLD_BRIGHT));
+                        }
+                        let name = self
+                            .label_map
+                            .get(&m.label_id)
+                            .map(|i| i.name.as_str())
+                            .unwrap_or("Không rõ");
+                        let region_name = area_name(m.area_id);
+                        draw_genshin_tooltip(
+                            &painter,
+                            rect,
+                            Pos2::new(sx, sy),
+                            &MarkerTooltipInfo {
+                                name,
+                                region_name: &region_name,
+                                marker_id: m.id,
+                                label_id: m.label_id,
+                                x: m.x,
+                                y: m.y,
+                                underground: m.underground,
+                                floor_id: m.floor_id.as_deref(),
+                                icon: self.sidebar_icon_textures.get(&m.label_id),
+                            },
                         );
-                        painter.circle_stroke(center, radius, Stroke::new(2.2, theme::GOLD_BRIGHT));
                     }
-                    let name = self
-                        .label_map
-                        .get(&m.label_id)
-                        .map(|i| i.name.as_str())
-                        .unwrap_or("Không rõ");
-                    let region_name = area_name(m.area_id);
-                    draw_genshin_tooltip(
-                        &painter,
-                        rect,
-                        Pos2::new(sx, sy),
-                        &MarkerTooltipInfo {
-                            name,
-                            region_name: &region_name,
-                            marker_id: m.id,
-                            label_id: m.label_id,
-                            x: m.x,
-                            y: m.y,
-                            underground: m.underground,
-                            floor_id: m.floor_id.as_deref(),
-                            icon: self.sidebar_icon_textures.get(&m.label_id),
-                        },
-                    );
+                }
+
+                // Selected marker detail popup & image lightbox
+                if let Some(sel_idx) = self.selected_marker_idx {
+                    if let Some(m) = self.markers.get(sel_idx).cloned() {
+                        let sx = rect.left() + ((m.x - left) * s) as f32;
+                        let sy = rect.top() + ((m.y - top) * s) as f32;
+                        let name = self
+                            .label_map
+                            .get(&m.label_id)
+                            .map(|i| i.name.clone())
+                            .unwrap_or_else(|| "Không rõ".to_string());
+                        let region_name = area_name(m.area_id);
+                        let info_opt = self.point_info_cache.get(&m.id);
+                        let img_url_opt = info_opt
+                            .map(|i| i.img_url.clone())
+                            .filter(|u| !u.is_empty());
+                        let img_tex_opt = img_url_opt
+                            .as_deref()
+                            .and_then(|u| self.point_image_textures.peek(u).cloned());
+                        let img_loading = img_url_opt
+                            .as_deref()
+                            .is_some_and(|u| self.point_image_loading.contains(u));
+                        let img_error = img_url_opt
+                            .as_deref()
+                            .and_then(|u| self.point_image_errors.get(u).map(String::as_str));
+
+                        let popup_out = draw_marker_detail_popup(
+                            ui,
+                            &MarkerDetailState {
+                                canvas_rect: rect,
+                                anchor_pos: Pos2::new(sx, sy),
+                                marker_id: m.id,
+                                label_id: m.label_id,
+                                name: &name,
+                                region_name: &region_name,
+                                x: m.x,
+                                y: m.y,
+                                underground: m.underground,
+                                floor_id: m.floor_id.as_deref(),
+                                elevation: m.elevation,
+                                icon: self.sidebar_icon_textures.get(&m.label_id),
+                                is_pinned: self.pinned_marker_ids.contains(&m.id),
+                                info_loading: self.point_info_loading.contains(&m.id),
+                                info_error: self.point_info_errors.get(&m.id).map(String::as_str),
+                                info: info_opt,
+                                image_loading: img_loading,
+                                image_error: img_error,
+                                image_texture: img_tex_opt.as_ref(),
+                            },
+                        );
+                        self.overlay_pointer_hit |= popup_out.pointer_over_popup;
+
+                        for p_act in popup_out.actions {
+                            match p_act {
+                                MarkerPopupAction::Close => self.clear_selected_marker(),
+                                MarkerPopupAction::TogglePin => self.toggle_pin_marker(m.id, ctx),
+                                MarkerPopupAction::RetryInfo => {
+                                    self.request_point_info(m.id, ctx, true)
+                                }
+                                MarkerPopupAction::RetryImage => {
+                                    if let Some(ref url) = img_url_opt {
+                                        self.request_point_image(url, ctx, true);
+                                    }
+                                }
+                                MarkerPopupAction::OpenImageLightbox => {
+                                    self.lightbox_open = true;
+                                }
+                                MarkerPopupAction::OpenApiLink => {
+                                    ctx.open_url(egui::OpenUrl::new_tab(point_info_url(m.id)));
+                                }
+                            }
+                        }
+
+                        if self.lightbox_open {
+                            if let (Some(ref url), Some(ref tex)) = (img_url_opt, img_tex_opt) {
+                                let (lb_act, lb_over) =
+                                    draw_point_image_lightbox(ui, rect, &name, tex);
+                                self.overlay_pointer_hit |= lb_over;
+                                match lb_act {
+                                    Some(LightboxAction::Close) => self.lightbox_open = false,
+                                    Some(LightboxAction::OpenImageInBrowser) => {
+                                        ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                                    }
+                                    None => {}
+                                }
+                            } else {
+                                self.lightbox_open = false;
+                            }
+                        }
+                    } else {
+                        self.clear_selected_marker();
+                    }
                 }
 
                 let has_overlay_actions = !overlay_out.actions.is_empty();
@@ -2025,6 +2381,9 @@ impl TeyvatMapApp {
                         OverlayAction::ToggleAnchors => {
                             self.show_anchors = !self.show_anchors;
                             self.save_current_settings(ctx);
+                        }
+                        OverlayAction::TogglePinnedMarkers => {
+                            self.toggle_show_pinned_markers(ctx);
                         }
                         OverlayAction::FocusPlayer => {
                             self.focus_player();

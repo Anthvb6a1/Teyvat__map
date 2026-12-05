@@ -60,8 +60,10 @@ pub struct SharedMapView {
     pub player_footprint_r: f64,
     pub show_markers: bool,
     pub show_underground: bool,
+    pub show_pinned_markers: bool,
     pub visible_label_ids: HashSet<i64>,
     pub visible_area_ids: HashSet<i64>,
+    pub pinned_marker_ids: HashSet<i64>,
     pub filter_active: bool,
     pub area_filter_active: bool,
     pub markers: Vec<Marker>,
@@ -102,8 +104,10 @@ impl SharedMapView {
             player_footprint_r: 0.0,
             show_markers: true,
             show_underground: false,
+            show_pinned_markers: true,
             visible_label_ids: HashSet::new(),
             visible_area_ids: HashSet::new(),
+            pinned_marker_ids: HashSet::new(),
             filter_active: false,
             area_filter_active: false,
             markers: Vec::new(),
@@ -613,6 +617,15 @@ fn paint_bubble_contents(
             if st.area_filter_active && !st.visible_area_ids.contains(&m.area_id) {
                 continue;
             }
+            let is_pinned = st.pinned_marker_ids.contains(&m.id);
+            if is_pinned && !st.show_pinned_markers {
+                continue;
+            }
+            let marker_tint = if is_pinned {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+            } else {
+                Color32::WHITE
+            };
             let dx = ((m.x - world_center[0]) * s) as f32;
             let dy = ((m.y - world_center[1]) * s) as f32;
             if dx * dx + dy * dy > bubble_r * bubble_r {
@@ -627,7 +640,7 @@ fn paint_bubble_contents(
                     Pos2::new(msx - sz.x * 0.5, msy - sz.y * tip_y),
                     sz,
                 );
-                painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
+                painter.image(tex.id(), m_rect, full_uv, marker_tint);
             } else {
                 if requested_markers.insert((m.label_id, m.underground)) {
                     pending_marker_reqs.push(AppCommand::RequestMarkerTexture {
@@ -654,13 +667,13 @@ fn paint_bubble_contents(
                         Pos2::new(msx - sz.x * 0.5, msy - sz.y * tip_y),
                         sz,
                     );
-                    painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
+                    painter.image(tex.id(), m_rect, full_uv, marker_tint);
                 } else {
                     let pin_w = (icon_size as f32 * st.marker_pin_aspect).round().max(1.0);
                     painter.circle_filled(
                         Pos2::new(msx, msy - icon_size as f32 * 0.5),
                         pin_w * 0.35,
-                        Color32::from_rgb(56, 189, 248),
+                        Color32::from_rgba_unmultiplied(56, 189, 248, if is_pinned { 95 } else { 255 }),
                     );
                 }
             }

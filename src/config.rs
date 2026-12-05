@@ -10,6 +10,7 @@ pub const DEFAULT_MAP_ORIGIN: [f64; 2] = [24207.0, 16411.0];
 pub const API_BASE: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc";
 pub const API_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/info";
 pub const API_ANCHORS: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/map_anchor/list";
+pub const API_POINT_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/point/info";
 pub const TILE_BASE_FMT_PREFIX: &str = "https://act-webstatic.hoyoverse.com/map_manage/map/";
 pub const UNDERGROUND_MARKER_URL: &str =
     "https://webstatic.hoyoverse.com/upload/static-resource/2022/12/29/65eebf6b7a8b5f4a86302f4c0ac9deca_5775722703419134293.png";
@@ -81,6 +82,10 @@ pub struct UserSettings {
     pub sidebar_open: bool,
     #[serde(default)]
     pub show_debug_hud: bool,
+    #[serde(default = "default_true")]
+    pub show_pinned_markers: bool,
+    #[serde(default)]
+    pub pinned_marker_ids: Vec<i64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -104,6 +109,8 @@ impl Default for UserSettings {
             filter_search: String::new(),
             sidebar_open: true,
             show_debug_hud: false,
+            show_pinned_markers: true,
+            pinned_marker_ids: Vec::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -148,6 +155,10 @@ pub fn underground_marker_path() -> PathBuf {
 
 pub fn user_settings_path() -> PathBuf {
     cache_root().join("user_settings.json")
+}
+
+pub fn point_images_cache_dir() -> PathBuf {
+    cache_root().join("point_images")
 }
 
 pub fn default_cache_index_dir() -> PathBuf {
@@ -272,5 +283,17 @@ mod tests {
         let parsed: UserSettings = serde_json::from_str(legacy_json).unwrap();
         assert!(parsed.sidebar_open);
         assert!(!parsed.show_debug_hud);
+        assert!(parsed.show_pinned_markers);
+        assert!(parsed.pinned_marker_ids.is_empty());
+
+        let tmp = std::env::temp_dir().join("teyvat_pinned_roundtrip_test.json");
+        let mut with_pins = UserSettings::default();
+        with_pins.show_pinned_markers = false;
+        with_pins.pinned_marker_ids = vec![163, 100810];
+        save_user_settings_to(&tmp, &with_pins);
+        let reloaded = load_user_settings_from(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!reloaded.show_pinned_markers);
+        assert_eq!(reloaded.pinned_marker_ids, vec![163, 100810]);
     }
 }

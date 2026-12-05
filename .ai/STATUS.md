@@ -1,17 +1,16 @@
 # Project Status
 
-- **Updated:** 2026-12-05 17:25
-- **Branch / Focus:** `main` — Sửa lỗi treo Not Responding khi khởi động sau đại tu UI
+- **Updated:** 2026-12-05 20:20
+- **Branch / Focus:** `main` — Popup chi tiết marker (`point/info`) & tính năng ghim marker
 
 ## Vừa làm xong
-- Sửa deadlock `egui::Context` trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs): tách `ctx.layer_id_at(pos)` ra khỏi `ctx.input(...)` qua `is_pointer_on_foreground(ctx)` và sửa thứ tự khóa `self.shared` vs `ctx.input` ở `save_current_settings` / `enter_bubble_mode`.
-- Đưa việc đọc/giải mã/thu nhỏ 720 icon PNG cục bộ sang luồng nền (`load_downscaled_icon_from_path`) và nạp dần tối đa 24 texture mỗi frame qua `icon_preload_rx` để tránh đơ UI khi mở app.
-- Thêm unit test `pointer_on_foreground_does_not_deadlock_and_detects_overlay` trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
-- Thiết kế & tích hợp giao diện phong cách Genshin Impact ([src/theme.rs](file:///d:/Teyvat__map/src/theme.rs), [src/ui_sidebar.rs](file:///d:/Teyvat__map/src/ui_sidebar.rs), [src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs), [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs)).
+- Thêm tải & cache thông tin điểm từ HoYoLAB `v1/map/point/info` (`fetch_point_info`, `fetch_or_load_point_image`, hỗ trợ giải mã cả `.gif` qua feature `gif` của `image`) trong [src/data.rs](file:///d:/Teyvat__map/src/data.rs), [src/config.rs](file:///d:/Teyvat__map/src/config.rs), [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml).
+- Thêm hộp thoại chi tiết khi click marker trên bản đồ (`draw_marker_detail_popup`) & lightbox phóng to ảnh (`draw_point_image_lightbox`) trong [src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs): tự ẩn vùng ảnh nếu `img` rỗng, hiển thị tag độ cao/khu vực/tầng ngầm, nội dung, thời gian cập nhật, nút mở link API và nút `Ghim` / `Đã ghim`.
+- Thêm tính năng ghim marker (`pinned_marker_ids`, `show_pinned_markers` lưu trong `user_settings.json`): marker đã ghim hiển thị mờ (alpha 95/255) trên cả bản đồ chính [src/app.rs](file:///d:/Teyvat__map/src/app.rs) lẫn bong bóng [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), kèm tùy chọn bật/tắt marker đã ghim trong sidebar [src/ui_sidebar.rs](file:///d:/Teyvat__map/src/ui_sidebar.rs), thanh HUD phải [src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs) và phím tắt `P`.
 
 ## Đang dở / Vấn đề cần lưu ý
-- Chưa test tương tác GUI trực tiếp với cửa sổ game thật sau đại tu giao diện.
+- Chưa test tương tác GUI trực tiếp với cửa sổ game thật sau đại tu giao diện & thêm popup marker.
 - Còn 6 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`.
 
 ## Bước tiếp theo
-- Mở `target\release\teyvat_map.exe` kiểm tra thực tế đóng/mở sidebar, thanh trượt zoom dọc, chip khu vực, tooltip marker, và chế độ bong bóng cùng game.
+- Mở `target\release\teyvat_map.exe` kiểm tra thực tế click marker (có ảnh / `.gif` / không ảnh), ghim mờ, nút bật/tắt điểm đã ghim, và chế độ bong bóng cùng game.

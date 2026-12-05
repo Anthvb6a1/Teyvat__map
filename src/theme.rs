@@ -393,6 +393,8 @@ pub enum VectorIcon {
     Info,
     Refresh,
     Image,
+    PinnedFilter,
+    ExternalLink,
 }
 
 pub fn draw_vector_icon(
@@ -610,6 +612,44 @@ pub fn draw_vector_icon(
                 thin,
             );
         }
+        VectorIcon::PinnedFilter => {
+            let pts = vec![
+                center + Vec2::new(-r * 0.48, -r * 0.78),
+                center + Vec2::new(r * 0.48, -r * 0.78),
+                center + Vec2::new(r * 0.48, r * 0.78),
+                center + Vec2::new(0.0, r * 0.36),
+                center + Vec2::new(-r * 0.48, r * 0.78),
+            ];
+            painter.add(Shape::closed_line(pts, stroke));
+            painter.line(
+                vec![
+                    center + Vec2::new(-r * 0.22, -r * 0.16),
+                    center + Vec2::new(-r * 0.04, r * 0.04),
+                    center + Vec2::new(r * 0.24, -r * 0.30),
+                ],
+                thin,
+            );
+        }
+        VectorIcon::ExternalLink => {
+            let box_rect = Rect::from_min_max(
+                center + Vec2::new(-r * 0.72, -r * 0.44),
+                center + Vec2::new(r * 0.44, r * 0.72),
+            );
+            painter.line(
+                vec![
+                    Pos2::new(box_rect.center().x, box_rect.top()),
+                    box_rect.left_top(),
+                    box_rect.left_bottom(),
+                    box_rect.right_bottom(),
+                    Pos2::new(box_rect.right(), box_rect.center().y),
+                ],
+                thin,
+            );
+            let tip = center + Vec2::new(r * 0.74, -r * 0.74);
+            painter.line_segment([center + Vec2::new(-r * 0.04, r * 0.04), tip], stroke);
+            painter.line_segment([tip, tip + Vec2::new(-r * 0.44, 0.0)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(0.0, r * 0.44)], stroke);
+        }
     }
 }
 
@@ -695,6 +735,8 @@ mod tests {
             VectorIcon::Info,
             VectorIcon::Refresh,
             VectorIcon::Image,
+            VectorIcon::PinnedFilter,
+            VectorIcon::ExternalLink,
         ];
 
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {

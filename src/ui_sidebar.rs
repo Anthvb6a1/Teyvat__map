@@ -66,6 +66,8 @@ pub struct SidebarState<'a> {
     pub visible_markers_count: usize,
     pub selected_labels_count: usize,
     pub total_labels_count: usize,
+    pub show_pinned_markers: bool,
+    pub pinned_markers_count: usize,
     pub area_items: &'a [SidebarAreaItem],
     pub visible_area_ids: &'a HashSet<i64>,
     pub filter_groups: &'a [SidebarFilterGroup],
@@ -92,6 +94,7 @@ pub enum SidebarAction {
     HideAllLabels,
     ToggleLabel(i64),
     ToggleGroupLabels(String),
+    TogglePinnedMarkers,
     SearchChanged,
 }
 
@@ -368,6 +371,25 @@ fn draw_markers_tab(
                     actions.push(SidebarAction::HideAllLabels);
                 }
             });
+            ui.add_space(4.0);
+            let pinned_label = if state.show_pinned_markers {
+                format!("Điểm đã ghim ({}): Đang hiện [P]", state.pinned_markers_count)
+            } else {
+                format!("Điểm đã ghim ({}): Đang ẩn [P]", state.pinned_markers_count)
+            };
+            if action_button(
+                ui,
+                &pinned_label,
+                state.show_pinned_markers,
+                false,
+                Vec2::new(ui.available_width(), 26.0),
+                true,
+            )
+            .on_hover_text("Bật hoặc tắt hiển thị các điểm đã ghim (hiển thị mờ khi bật)")
+            .clicked()
+            {
+                actions.push(SidebarAction::TogglePinnedMarkers);
+            }
         });
 
     draw_regions(ui, state, actions);
@@ -1068,6 +1090,8 @@ mod tests {
                     visible_markers_count: 5,
                     selected_labels_count: 1,
                     total_labels_count: 1,
+                    show_pinned_markers: true,
+                    pinned_markers_count: 2,
                     area_items: &areas,
                     visible_area_ids: &visible_areas,
                     filter_groups: &groups,

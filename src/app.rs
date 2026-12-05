@@ -9,12 +9,13 @@ use crate::config::{
     UNDERGROUND_MARKER_ICON_CENTER_Y, UNDERGROUND_MARKER_ICON_SCALE,
 };
 use crate::data::{
-    fetch_anchors, fetch_map_meta, load_color_image_from_path, load_or_fetch_underground_marker,
-    load_spot_kinds, Anchor, AssetResult, AssetWorkerPool, LabelInfo, MapMeta, Marker, MarkerIndex,
+    area_name, area_sort_key, fetch_anchors, fetch_map_meta, load_color_image_from_path,
+    load_or_fetch_underground_marker, load_spot_kinds, Anchor, AssetResult, AssetWorkerPool,
+    LabelInfo, MapMeta, Marker, MarkerIndex,
 };
 use crate::locator::{
-    build_index_from_tiles, locator_z0_to_map_xy, mat_from_bgr_bytes, read_image_unicode,
-    LocateResult, TeyvatMinimapLocator, TrackingSession,
+    build_index_from_tiles, collect_leaf_anchor_boxes, locator_z0_to_map_xy, mat_from_bgr_bytes,
+    read_image_unicode, LocateResult, TeyvatMinimapLocator, TrackingSession,
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{
@@ -68,6 +69,13 @@ struct FilterItem {
     search_name: String,
     count: usize,
     parent_key: String,
+}
+
+#[derive(Clone)]
+struct AreaItem {
+    area_id: i64,
+    name: String,
+    count: usize,
 }
 
 pub fn setup_vietnamese_fonts(ctx: &egui::Context) {
@@ -243,11 +251,15 @@ pub struct TeyvatMapApp {
     label_map: HashMap<i64, LabelInfo>,
     visible_label_ids: HashSet<i64>,
     all_marker_label_ids: HashSet<i64>,
+    visible_area_ids: HashSet<i64>,
+    all_area_ids: HashSet<i64>,
+    area_items: Vec<AreaItem>,
     filter_groups: Vec<(String, Vec<FilterItem>)>,
     filter_search: String,
 
     anchors_parent: Vec<Anchor>,
     anchors_child: Vec<Anchor>,
+    anchors_leaf_boxes: Vec<(f64, f64, f64, f64)>,
 
     // Assets & textures
     assets: AssetWorkerPool,
@@ -278,6 +290,25 @@ pub struct TeyvatMapApp {
     prev_focused: Option<bool>,
     is_closing: bool,
     last_retry_clear: Instant,
+}
+
+const WHEEL_ZOOM_STEP_PER_NOTCH: f64 = 0.25;
+
+fn compute_wheel_zoom_step(
+    scroll_y: f32,
+    zoom_delta: f32,
+    line_scroll_speed: f32,
+    step_per_notch: f64,
+) -> f64 {
+    let line_speed = (line_scroll_speed as f64).max(1.0);
+    let mut step = 0.0f64;
+    if scroll_y.is_finite() && scroll_y.abs() > 0.0 {
+        step += (scroll_y as f64 / line_speed) * step_per_notch;
+    }
+    if zoom_delta.is_finite() && zoom_delta > 0.0 && (zoom_delta - 1.0).abs() > 1e-6 {
+        step += (zoom_delta as f64).log2();
+    }
+    step.clamp(-1.5, 1.5)
 }
 
 impl TeyvatMapApp {
@@ -380,9 +411,13 @@ impl TeyvatMapApp {
             label_map: HashMap::new(),
             visible_label_ids: HashSet::new(),
             all_marker_label_ids: HashSet::new(),
+            visible_area_ids: HashSet::new(),
+            all_area_ids: HashSet::new(),
+            area_items: Vec::new(),
             filter_groups: Vec::new(),
             anchors_parent: Vec::new(),
             anchors_child: Vec::new(),
+            anchors_leaf_boxes: Vec::new(),
             assets,
             pin_rgba,
             underground_rgba: None,
@@ -480,6 +515,15 @@ impl TeyvatMapApp {
         let mut vis: Vec<i64> = self.visible_label_ids.iter().copied().collect();
         vis.sort_unstable();
         self.settings.visible_label_ids = Some(vis);
+        if self.spots_loaded {
+            if self.visible_area_ids.len() == self.all_area_ids.len() {
+                self.settings.visible_area_ids = None;
+            } else {
+                let mut vis_areas: Vec<i64> = self.visible_area_ids.iter().copied().collect();
+                vis_areas.sort_unstable();
+                self.settings.visible_area_ids = Some(vis_areas);
+            }
+        }
 
         if let Ok(st) = self.shared.lock() {
             if let Some(pos) = st.bubble_pos {
@@ -520,6 +564,7 @@ impl TeyvatMapApp {
                     if self.spots_loaded && meta.origin == [0.0, 0.0] && !self.markers.is_empty() {
                         self.apply_auto_origin();
                     }
+                    self.sync_locator_anchors();
                     let _ = &mut meta;
                 }
                 StartupEvent::Spots(Ok((markers, labels))) => {
@@ -535,6 +580,30 @@ impl TeyvatMapApp {
                             .collect();
                     } else {
                         self.visible_label_ids = self.all_marker_label_ids.clone();
+                    }
+                    let mut area_counts: HashMap<i64, usize> = HashMap::new();
+                    for m in &self.markers {
+                        *area_counts.entry(m.area_id).or_default() += 1;
+                    }
+                    self.all_area_ids = area_counts.keys().copied().collect();
+                    let mut areas: Vec<AreaItem> = area_counts
+                        .into_iter()
+                        .map(|(area_id, count)| AreaItem {
+                            area_id,
+                            name: area_name(area_id),
+                            count,
+                        })
+                        .collect();
+                    areas.sort_by_key(|a| area_sort_key(a.area_id));
+                    self.area_items = areas;
+                    if let Some(saved_areas) = &self.settings.visible_area_ids {
+                        let saved_set: HashSet<i64> = saved_areas.iter().copied().collect();
+                        self.visible_area_ids = saved_set
+                            .intersection(&self.all_area_ids)
+                            .copied()
+                            .collect();
+                    } else {
+                        self.visible_area_ids = self.all_area_ids.clone();
                     }
                     if self.meta_loaded && self.meta.origin == [0.0, 0.0] && !self.markers.is_empty()
                     {
@@ -566,7 +635,9 @@ impl TeyvatMapApp {
                         st.markers = self.markers.clone();
                         st.marker_index = Some(idx);
                         st.visible_label_ids = self.visible_label_ids.clone();
+                        st.visible_area_ids = self.visible_area_ids.clone();
                         st.filter_active = true;
+                        st.area_filter_active = true;
                         st.marker_textures.clear();
                     }
                 }
@@ -593,6 +664,8 @@ impl TeyvatMapApp {
                     }
                     self.anchors_parent = parents;
                     self.anchors_child = children;
+                    self.anchors_leaf_boxes = collect_leaf_anchor_boxes(&anchors);
+                    self.sync_locator_anchors();
                 }
                 StartupEvent::UndergroundPin(opt_ci) => {
                     self.underground_rgba = opt_ci.map(|ci| color_image_to_rgba(&ci));
@@ -611,6 +684,7 @@ impl TeyvatMapApp {
                     self.locator_status_text = format!(
                         "Sẵn sàng ({keypoints} keypoints) · Ctrl+V hoặc [L] để theo dõi"
                     );
+                    self.sync_locator_anchors();
                 }
                 StartupEvent::LocatorMissing => {
                     self.locator = None;
@@ -773,6 +847,19 @@ impl TeyvatMapApp {
         }
     }
 
+    fn sync_locator_anchors(&self) {
+        if let Some(loc) = &self.locator {
+            if !self.anchors_leaf_boxes.is_empty()
+                && self.meta_loaded
+                && self.meta.origin != [0.0, 0.0]
+            {
+                if let Ok(mut guard) = loc.lock() {
+                    guard.set_anchor_boxes(&self.anchors_leaf_boxes, self.meta.origin);
+                }
+            }
+        }
+    }
+
     fn apply_auto_origin(&mut self) {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -799,13 +886,27 @@ impl TeyvatMapApp {
         }
     }
 
+    fn sync_visible_areas(&mut self, ctx: &egui::Context) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.visible_area_ids = self.visible_area_ids.clone();
+        }
+        self.rebuild_filter_groups();
+        self.save_current_settings(ctx);
+    }
+
     fn rebuild_filter_groups(&mut self) {
         let mut counts: HashMap<i64, usize> = HashMap::new();
         for m in &self.markers {
-            *counts.entry(m.label_id).or_default() += 1;
+            if self.visible_area_ids.contains(&m.area_id) {
+                *counts.entry(m.label_id).or_default() += 1;
+            }
         }
         let mut groups: BTreeMap<(u8, i64, String), Vec<FilterItem>> = BTreeMap::new();
         for (&lid, info) in &self.label_map {
+            let count = *counts.get(&lid).unwrap_or(&0);
+            if count == 0 {
+                continue;
+            }
             let key = match info.parent_id {
                 Some(pid) => (0, pid, pid.to_string()),
                 None => (1, 0, "Không rõ".to_string()),
@@ -819,7 +920,7 @@ impl TeyvatMapApp {
                 label_id: lid,
                 search_name: name.to_lowercase(),
                 name,
-                count: *counts.get(&lid).unwrap_or(&0),
+                count,
                 parent_key: match info.parent_id {
                     Some(pid) => pid.to_string(),
                     None => "Không rõ".to_string(),
@@ -854,6 +955,7 @@ impl TeyvatMapApp {
         }
         self.locator_status_text = if res.stage == "odometry"
             || res.stage.starts_with("local_template")
+            || res.stage == "global_city_template"
         {
             format!(
                 "Pos: ({:.0}, {:.0}) · {:.1} ms · {}% [{}] · {}",
@@ -1352,7 +1454,10 @@ impl TeyvatMapApp {
                 let visible_markers: usize = self
                     .markers
                     .iter()
-                    .filter(|m| self.visible_label_ids.contains(&m.label_id))
+                    .filter(|m| {
+                        self.visible_label_ids.contains(&m.label_id)
+                            && self.visible_area_ids.contains(&m.area_id)
+                    })
                     .count();
                 let selected_labels = self
                     .filter_groups
@@ -1377,6 +1482,66 @@ impl TeyvatMapApp {
                             .color(Color32::from_rgb(185, 216, 232)),
                         );
                     });
+
+                ui.add_space(6.0);
+                let selected_areas = self.visible_area_ids.len();
+                let total_areas = self.area_items.len();
+                let all_areas_selected = total_areas > 0 && selected_areas == total_areas;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Vùng hiển thị ({selected_areas}/{total_areas})"
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(200, 218, 232)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .selectable_label(self.visible_area_ids.is_empty(), "Bỏ chọn")
+                            .clicked()
+                        {
+                            self.visible_area_ids.clear();
+                            self.sync_visible_areas(ctx);
+                        }
+                        if ui
+                            .selectable_label(all_areas_selected, "Tất cả")
+                            .clicked()
+                        {
+                            self.visible_area_ids = self.all_area_ids.clone();
+                            self.sync_visible_areas(ctx);
+                        }
+                    });
+                });
+                if !self.area_items.is_empty() {
+                    let mut area_action: Option<(i64, bool)> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for area in &self.area_items {
+                            let active = self.visible_area_ids.contains(&area.area_id);
+                            let resp = ui
+                                .selectable_label(active, &area.name)
+                                .on_hover_text(format!(
+                                    "{} ({} điểm)\nClick: bật/tắt · Chuột phải: chỉ hiện vùng này",
+                                    area.name, area.count
+                                ));
+                            if resp.clicked() {
+                                area_action = Some((area.area_id, false));
+                            } else if resp.secondary_clicked() {
+                                area_action = Some((area.area_id, true));
+                            }
+                        }
+                    });
+                    if let Some((aid, solo)) = area_action {
+                        if solo {
+                            self.visible_area_ids.clear();
+                            self.visible_area_ids.insert(aid);
+                        } else if !self.visible_area_ids.remove(&aid) {
+                            self.visible_area_ids.insert(aid);
+                        }
+                        self.sync_visible_areas(ctx);
+                    }
+                }
 
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
@@ -1574,15 +1739,25 @@ impl TeyvatMapApp {
                     }
                 }
 
-                // Wheel zoom anchored at cursor
+                // Wheel / pinch zoom anchored at cursor
                 if resp.hovered() {
-                    let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-                    if scroll_y.abs() > 0.0 {
-                        let step = if scroll_y > 0.0 { 0.25 } else { -0.25 };
-                        let pointer_pos = ctx
-                            .input(|i| i.pointer.hover_pos())
-                            .unwrap_or_else(|| rect.center());
-                        self.zoom_at(rect, pointer_pos, step);
+                    let (scroll_y, zoom_delta, pointer_pos) = ctx.input(|i| {
+                        (
+                            i.smooth_scroll_delta.y,
+                            i.zoom_delta(),
+                            i.pointer.hover_pos(),
+                        )
+                    });
+                    let line_speed = ctx.options(|opt| opt.input_options.line_scroll_speed);
+                    let step = compute_wheel_zoom_step(
+                        scroll_y,
+                        zoom_delta,
+                        line_speed,
+                        WHEEL_ZOOM_STEP_PER_NOTCH,
+                    );
+                    if step.abs() > 1e-6 {
+                        let anchor = pointer_pos.unwrap_or_else(|| rect.center());
+                        self.zoom_at(rect, anchor, step);
                     }
                 }
 
@@ -1762,6 +1937,9 @@ impl TeyvatMapApp {
                             continue;
                         }
                         if !self.visible_label_ids.contains(&m.label_id) {
+                            continue;
+                        }
+                        if !self.visible_area_ids.contains(&m.area_id) {
                             continue;
                         }
                         filtered_indices.push(idx);
@@ -2140,14 +2318,42 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
                     "Sample {}: z0=({:.1}, {:.1}), scale_z1={:.3}, inliers={}, {:.1} ms [{}]",
                     fname, res.x_z0, res.y_z0, res.scale_z1, res.inliers, res.elapsed_ms, res.stage
                 );
-            }
-            None if fname.contains("04.25.48.59") => {
-                println!("Sample {}: global None (expected sparse-index local-only city)", fname);
+                let expected: Option<(f64, f64)> = if fname.contains("04.25.48.59") {
+                    Some((9874.0, 12980.0))
+                } else if fname.contains("13.09.02.72") {
+                    Some((9826.0, 12998.0))
+                } else if fname.contains("13.09.10.43") {
+                    Some((9906.0, 12974.0))
+                } else {
+                    None
+                };
+                if let Some((ex, ey)) = expected {
+                    if (res.x_z0 - ex).abs() >= 10.0 || (res.y_z0 - ey).abs() >= 10.0 {
+                        return Err(format!(
+                            "Sample {fname} sai tọa độ: z0=({:.1}, {:.1}), expected=({ex:.1}, {ey:.1})",
+                            res.x_z0, res.y_z0
+                        ));
+                    }
+                }
             }
             None => {
                 return Err(format!("locate_global không khớp {}!", sp.display()));
             }
         }
+    }
+
+    if let Some(first_sample) = sample_paths.first() {
+        let img = read_image_unicode(first_sample)?;
+        let fake_roi = opencv::core::Mat::roi(&img, opencv::core::Rect::new(800, 400, 170, 170))
+            .map_err(|e| format!("fake_roi error: {e}"))?;
+        let fake_owned = fake_roi.try_clone().map_err(|e| format!("fake_roi clone: {e}"))?;
+        if let Some(res) = loc.locate_global(&fake_owned, 96, None)? {
+            return Err(format!(
+                "False positive trên crop 3D scene: z0=({:.1}, {:.1}) [{}]",
+                res.x_z0, res.y_z0, res.stage
+            ));
+        }
+        println!("False-positive rejection (3D scene crop) OK");
     }
 
     let dornman1 = PathBuf::from(r"D:\Img_test\Genshin Impact Screenshot 2026.12.05 - 04.12.25.84.png");
@@ -2429,4 +2635,32 @@ pub fn run_capture_test(explicit_index: Option<&PathBuf>) -> Result<(), String> 
         std::thread::sleep(Duration::from_millis(120));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_zoom_step_scales_across_smooth_frames() {
+        // Simulate 1 wheel notch (+40.0 points) drained over multiple frames
+        let frames = [18.0f32, 10.0, 6.0, 3.5, 1.5, 1.0];
+        let total_pos: f64 = frames
+            .iter()
+            .map(|&dy| compute_wheel_zoom_step(dy, 1.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH))
+            .sum();
+        assert!((total_pos - 0.25).abs() < 1e-6, "got {total_pos}");
+
+        let total_neg: f64 = frames
+            .iter()
+            .map(|&dy| compute_wheel_zoom_step(-dy, 1.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH))
+            .sum();
+        assert!((total_neg + 0.25).abs() < 1e-6, "got {total_neg}");
+    }
+
+    #[test]
+    fn wheel_zoom_step_handles_pinch_or_ctrl_zoom() {
+        let step = compute_wheel_zoom_step(0.0, 2.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH);
+        assert!((step - 1.0).abs() < 1e-6, "got {step}");
+    }
 }

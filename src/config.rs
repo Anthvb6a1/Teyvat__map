@@ -5,6 +5,7 @@ pub const MAP_ID: i32 = 2;
 pub const TILE_SIZE: i32 = 256;
 pub const TILE_FORMAT: &str = "webp";
 pub const LOCATOR_Z0_TILE_OFFSET_PX: f64 = 16.0 * 256.0; // 4096.0 px
+pub const DEFAULT_MAP_ORIGIN: [f64; 2] = [24207.0, 16411.0];
 
 pub const API_BASE: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc";
 pub const API_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/info";
@@ -73,6 +74,8 @@ pub struct UserSettings {
     #[serde(default)]
     pub visible_label_ids: Option<Vec<i64>>,
     #[serde(default)]
+    pub visible_area_ids: Option<Vec<i64>>,
+    #[serde(default)]
     pub filter_search: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -93,6 +96,7 @@ impl Default for UserSettings {
             center: None,
             window: None,
             visible_label_ids: None,
+            visible_area_ids: None,
             filter_search: String::new(),
             extra: serde_json::Map::new(),
         }

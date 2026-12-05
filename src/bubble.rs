@@ -19,6 +19,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const BUBBLE_WINDOW_TITLE: &str = "Teyvat Map Bubble";
+const BUBBLE_ZOOM_FACTOR_PER_NOTCH: f64 = 1.12;
+
+fn compute_bubble_zoom_factor(scroll_y: f32, zoom_delta: f32, line_scroll_speed: f32) -> f64 {
+    let line_speed = (line_scroll_speed as f64).max(1.0);
+    let mut factor = 1.0f64;
+    if scroll_y.is_finite() && scroll_y.abs() > 0.0 {
+        let notches = (scroll_y as f64 / line_speed).clamp(-4.0, 4.0);
+        factor *= BUBBLE_ZOOM_FACTOR_PER_NOTCH.powf(notches);
+    }
+    if zoom_delta.is_finite() && zoom_delta > 0.0 && (zoom_delta - 1.0).abs() > 1e-6 {
+        factor *= (zoom_delta as f64).clamp(0.5, 2.0);
+    }
+    factor
+}
 
 #[derive(Debug, Clone)]
 pub enum AppCommand {
@@ -43,7 +57,9 @@ pub struct SharedMapView {
     pub show_markers: bool,
     pub show_underground: bool,
     pub visible_label_ids: HashSet<i64>,
+    pub visible_area_ids: HashSet<i64>,
     pub filter_active: bool,
+    pub area_filter_active: bool,
     pub markers: Vec<Marker>,
     pub marker_index: Option<MarkerIndex>,
     pub tile_textures: LruCache<(i32, i32, i32), TextureHandle>,
@@ -81,7 +97,9 @@ impl SharedMapView {
             show_markers: true,
             show_underground: false,
             visible_label_ids: HashSet::new(),
+            visible_area_ids: HashSet::new(),
             filter_active: false,
+            area_filter_active: false,
             markers: Vec::new(),
             marker_index: None,
             tile_textures: LruCache::new(std::num::NonZeroUsize::new(800).unwrap()),
@@ -239,20 +257,25 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
 
             // Handle free dragging via Win32 cursor pos
             let outer_min = b_ctx.input(|i| i.viewport().outer_rect.map(|r| [r.min.x, r.min.y]));
-            let (primary_pressed, primary_down, primary_released, scroll_y) = b_ctx.input(|i| {
-                (
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_down(),
-                    i.pointer.primary_released(),
-                    i.smooth_scroll_delta.y,
-                )
-            });
+            let (primary_pressed, primary_down, primary_released, scroll_y, zoom_delta) =
+                b_ctx.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.smooth_scroll_delta.y,
+                        i.zoom_delta(),
+                    )
+                });
 
-            if scroll_y.abs() > 0.0 {
-                let mut st = shared_clone.lock().unwrap();
-                let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                st.bubble_zoom_factor = (st.bubble_zoom_factor * factor).clamp(0.5, 2.5);
-                b_ctx.request_repaint();
+            if resp.hovered() {
+                let line_speed = b_ctx.options(|opt| opt.input_options.line_scroll_speed);
+                let factor = compute_bubble_zoom_factor(scroll_y, zoom_delta, line_speed);
+                if (factor - 1.0).abs() > 1e-6 {
+                    let mut st = shared_clone.lock().unwrap();
+                    st.bubble_zoom_factor = (st.bubble_zoom_factor * factor).clamp(0.5, 2.5);
+                    b_ctx.request_repaint();
+                }
             }
 
             if resp.hovered() && primary_pressed {
@@ -488,6 +511,9 @@ fn paint_bubble_contents(
             if st.filter_active && !st.visible_label_ids.contains(&m.label_id) {
                 continue;
             }
+            if st.area_filter_active && !st.visible_area_ids.contains(&m.area_id) {
+                continue;
+            }
             let dx = ((m.x - world_center[0]) * s) as f32;
             let dy = ((m.y - world_center[1]) * s) as f32;
             if dx * dx + dy * dy > bubble_r * bubble_r {
@@ -575,4 +601,25 @@ fn paint_bubble_contents(
         );
     }
     had_missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubble_zoom_factor_scales_across_smooth_frames() {
+        let frames = [18.0f32, 10.0, 6.0, 3.5, 1.5, 1.0];
+        let total_pos: f64 = frames
+            .iter()
+            .map(|&dy| compute_bubble_zoom_factor(dy, 1.0, 40.0))
+            .product();
+        assert!((total_pos - 1.12).abs() < 1e-6, "got {total_pos}");
+
+        let total_neg: f64 = frames
+            .iter()
+            .map(|&dy| compute_bubble_zoom_factor(-dy, 1.0, 40.0))
+            .product();
+        assert!((total_neg - (1.0 / 1.12)).abs() < 1e-6, "got {total_neg}");
+    }
 }

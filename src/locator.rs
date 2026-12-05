@@ -1,4 +1,8 @@
-use crate::config::{default_cache_index_dir, LOCATOR_Z0_TILE_OFFSET_PX};
+use crate::config::{
+    anchors_cache_path, default_cache_index_dir, DEFAULT_MAP_ORIGIN, LOCATOR_Z0_TILE_OFFSET_PX,
+};
+use crate::data::Anchor;
+use flate2::read::GzDecoder;
 use memmap2::Mmap;
 use opencv::{
     core::{
@@ -254,6 +258,178 @@ fn encode_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
     out
 }
 
+struct AnchorPatch2x {
+    x0_z1: usize,
+    y0_z1: usize,
+    w2: i32,
+    h2: i32,
+    hp2: Vec<u8>,
+}
+
+fn mat_from_u8_slice(data: &[u8], rows: i32, cols: i32) -> Result<Mat, String> {
+    if rows <= 0 || cols <= 0 || data.len() < (rows * cols) as usize {
+        return Err("Invalid u8 slice dimensions".to_string());
+    }
+    let mut mat = Mat::new_rows_cols_with_default(rows, cols, CV_8UC1, Scalar::all(0.0))
+        .map_err(|e| format!("Mat u8 alloc error: {e}"))?;
+    let need = (rows * cols) as usize;
+    let dst = mat.data_bytes_mut().map_err(|e| format!("Mat u8 bytes_mut: {e}"))?;
+    if dst.len() >= need {
+        dst[..need].copy_from_slice(&data[..need]);
+    } else {
+        let r_us = rows as usize;
+        let c_us = cols as usize;
+        for r in 0..r_us {
+            let row_bytes = mat.at_row_mut::<u8>(r as i32).map_err(|e| format!("at_row_mut: {e}"))?;
+            row_bytes[..c_us].copy_from_slice(&data[r * c_us..(r + 1) * c_us]);
+        }
+    }
+    Ok(mat)
+}
+
+fn mat_to_u8_vec(mat: &Mat) -> Result<Vec<u8>, String> {
+    let rows = mat.rows();
+    let cols = mat.cols();
+    if rows <= 0 || cols <= 0 {
+        return Err("Empty Mat".to_string());
+    }
+    let r_us = rows as usize;
+    let c_us = cols as usize;
+    if mat.is_continuous() {
+        let bytes = mat.data_bytes().map_err(|e| format!("data_bytes: {e}"))?;
+        if bytes.len() >= r_us * c_us {
+            return Ok(bytes[..r_us * c_us].to_vec());
+        }
+    }
+    let mut out = Vec::with_capacity(r_us * c_us);
+    for r in 0..rows {
+        let row = mat.at_row::<u8>(r).map_err(|e| format!("at_row: {e}"))?;
+        out.extend_from_slice(&row[..c_us]);
+    }
+    Ok(out)
+}
+
+fn blur5x5_u8(src: &[u8], w: usize, h: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || src.len() < w * h {
+        return Vec::new();
+    }
+    let mut horiz = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out_row = &mut horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            let x_m2 = x.saturating_sub(2);
+            let x_m1 = x.saturating_sub(1);
+            let x_p1 = (x + 1).min(w - 1);
+            let x_p2 = (x + 2).min(w - 1);
+            let sum = row[x_m2] as f32
+                + 4.0 * row[x_m1] as f32
+                + 6.0 * row[x] as f32
+                + 4.0 * row[x_p1] as f32
+                + row[x_p2] as f32;
+            out_row[x] = sum * (1.0 / 16.0);
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let y_m2 = y.saturating_sub(2) * w;
+        let y_m1 = y.saturating_sub(1) * w;
+        let y_0 = y * w;
+        let y_p1 = (y + 1).min(h - 1) * w;
+        let y_p2 = (y + 2).min(h - 1) * w;
+        for x in 0..w {
+            let sum = horiz[y_m2 + x]
+                + 4.0 * horiz[y_m1 + x]
+                + 6.0 * horiz[y_0 + x]
+                + 4.0 * horiz[y_p1 + x]
+                + horiz[y_p2 + x];
+            out[y_0 + x] = sum * (1.0 / 16.0);
+        }
+    }
+    out
+}
+
+fn highpass_u8(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let blur = blur5x5_u8(src, w, h);
+    src.iter()
+        .zip(blur.iter())
+        .map(|(&s, &b)| ((s as f32 - b).round() + 128.0).clamp(0.0, 255.0) as u8)
+        .collect()
+}
+
+fn highpass_masked_corr(patch: &[u8], tpl: &[u8], mask: &[u8], w: usize, h: usize) -> f64 {
+    let n = w * h;
+    if n == 0 || patch.len() < n || tpl.len() < n || mask.len() < n {
+        return -1.0;
+    }
+    let blur_p = blur5x5_u8(patch, w, h);
+    let blur_t = blur5x5_u8(tpl, w, h);
+    let mut count = 0usize;
+    let mut sum_p = 0.0f64;
+    let mut sum_t = 0.0f64;
+    for i in 0..n {
+        if mask[i] > 0 {
+            sum_p += patch[i] as f64 - blur_p[i] as f64;
+            sum_t += tpl[i] as f64 - blur_t[i] as f64;
+            count += 1;
+        }
+    }
+    if count < 16 {
+        return -1.0;
+    }
+    let mean_p = sum_p / count as f64;
+    let mean_t = sum_t / count as f64;
+    let mut num = 0.0f64;
+    let mut norm_p = 0.0f64;
+    let mut norm_t = 0.0f64;
+    for i in 0..n {
+        if mask[i] > 0 {
+            let dp = (patch[i] as f64 - blur_p[i] as f64) - mean_p;
+            let dt = (tpl[i] as f64 - blur_t[i] as f64) - mean_t;
+            num += dp * dt;
+            norm_p += dp * dp;
+            norm_t += dt * dt;
+        }
+    }
+    let denom = (norm_p * norm_t).sqrt();
+    if denom < 1e-6 {
+        return 0.0;
+    }
+    (num / denom).clamp(-1.0, 1.0)
+}
+
+pub fn collect_leaf_anchor_boxes(anchors: &[Anchor]) -> Vec<(f64, f64, f64, f64)> {
+    fn walk(a: &Anchor, out: &mut Vec<(f64, f64, f64, f64)>) {
+        if a.children.is_empty() {
+            out.push((a.l_x, a.l_y, a.r_x, a.r_y));
+        } else {
+            for ch in &a.children {
+                walk(ch, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for a in anchors {
+        walk(a, &mut out);
+    }
+    out
+}
+
+fn load_cached_anchor_boxes() -> Vec<(f64, f64, f64, f64)> {
+    let Ok(bytes) = std::fs::read(anchors_cache_path()) else {
+        return Vec::new();
+    };
+    let mut dec = GzDecoder::new(&bytes[..]);
+    let mut s = String::new();
+    if dec.read_to_string(&mut s).is_err() {
+        return Vec::new();
+    }
+    let Ok(anchors) = serde_json::from_str::<Vec<Anchor>>(&s) else {
+        return Vec::new();
+    };
+    collect_leaf_anchor_boxes(&anchors)
+}
+
 pub struct TeyvatMinimapLocator {
     // Drop flann before descriptors because OpenCV FLANN can hold a reference to the training Mat.
     flann: flann::Index,
@@ -269,6 +445,8 @@ pub struct TeyvatMinimapLocator {
     sift: Ptr<SIFT>,
     sift_local: Ptr<SIFT>,
     bf: Ptr<BFMatcher>,
+    anchor_patches_2x: Vec<AnchorPatch2x>,
+    last_city_template_miss: Option<Instant>,
 }
 
 impl TeyvatMinimapLocator {
@@ -350,7 +528,7 @@ impl TeyvatMinimapLocator {
         let bf = BFMatcher::create(core::NORM_L2, false)
             .map_err(|e| format!("BFMatcher create error: {e}"))?;
 
-        Ok(Self {
+        let mut loc = Self {
             flann,
             descriptors,
             pts,
@@ -364,7 +542,91 @@ impl TeyvatMinimapLocator {
             sift,
             sift_local,
             bf,
-        })
+            anchor_patches_2x: Vec::new(),
+            last_city_template_miss: None,
+        };
+        loc.set_anchor_boxes(&load_cached_anchor_boxes(), DEFAULT_MAP_ORIGIN);
+        Ok(loc)
+    }
+
+    pub fn set_anchor_boxes(&mut self, boxes_map_xy: &[(f64, f64, f64, f64)], origin: [f64; 2]) {
+        if boxes_map_xy.is_empty() || self.z1_to_z0 <= 0.0 {
+            return;
+        }
+        let mut patches = Vec::with_capacity(boxes_map_xy.len());
+        let pad_z1 = 48isize;
+        for &(ax0, ay0, ax1, ay1) in boxes_map_xy {
+            let (lx, rx) = if ax0 <= ax1 { (ax0, ax1) } else { (ax1, ax0) };
+            let (ly, ry) = if ay0 <= ay1 { (ay0, ay1) } else { (ay1, ay0) };
+            let x0 = (((lx + origin[0] - LOCATOR_Z0_TILE_OFFSET_PX) / self.z1_to_z0).floor()
+                as isize
+                - pad_z1)
+                .clamp(0, self.map_w as isize) as usize;
+            let x1 = (((rx + origin[0] - LOCATOR_Z0_TILE_OFFSET_PX) / self.z1_to_z0).ceil()
+                as isize
+                + pad_z1)
+                .clamp(0, self.map_w as isize) as usize;
+            let y0 = (((ly + origin[1] - LOCATOR_Z0_TILE_OFFSET_PX) / self.z1_to_z0).floor()
+                as isize
+                - pad_z1)
+                .clamp(0, self.map_h as isize) as usize;
+            let y1 = (((ry + origin[1] - LOCATOR_Z0_TILE_OFFSET_PX) / self.z1_to_z0).ceil()
+                as isize
+                + pad_z1)
+                .clamp(0, self.map_h as isize) as usize;
+            let pw = x1.saturating_sub(x0);
+            let ph = y1.saturating_sub(y0);
+            if pw < 64 || ph < 64 {
+                continue;
+            }
+            let Ok(patch) = self.read_map_patch(x0, y0, x1, y1) else {
+                continue;
+            };
+            let mut max_val = 0.0;
+            let _ = core::min_max_loc(
+                &patch,
+                None,
+                Some(&mut max_val),
+                None,
+                None,
+                &core::no_array(),
+            );
+            if max_val <= 5.0 {
+                continue;
+            }
+            let w2 = (pw / 2) as i32;
+            let h2 = (ph / 2) as i32;
+            if w2 < 24 || h2 < 24 {
+                continue;
+            }
+            let mut p2 = Mat::default();
+            if imgproc::resize(
+                &patch,
+                &mut p2,
+                Size::new(w2, h2),
+                0.0,
+                0.0,
+                imgproc::INTER_AREA,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let Ok(p2_bytes) = mat_to_u8_vec(&p2) else {
+                continue;
+            };
+            let hp2 = highpass_u8(&p2_bytes, w2 as usize, h2 as usize);
+            patches.push(AnchorPatch2x {
+                x0_z1: x0,
+                y0_z1: y0,
+                w2,
+                h2,
+                hp2,
+            });
+        }
+        if !patches.is_empty() {
+            self.anchor_patches_2x = patches;
+        }
     }
 
     fn load_or_build_flann(index_dir: &Path, descriptors: &Mat) -> Result<flann::Index, String> {
@@ -1030,10 +1292,284 @@ impl TeyvatMinimapLocator {
         ex: &ExtractedMinimap,
         checks: i32,
     ) -> Result<Option<LocateResult>, String> {
+        self.locate_global_extracted_inner(ex, checks, true)
+    }
+
+    fn locate_global_extracted_inner(
+        &mut self,
+        ex: &ExtractedMinimap,
+        checks: i32,
+        allow_city_template: bool,
+    ) -> Result<Option<LocateResult>, String> {
         if let Some(res) = self.locate_global_pass(ex, 1.0, checks, "")? {
+            self.last_city_template_miss = None;
             return Ok(Some(res));
         }
-        self.locate_global_pass(ex, 0.45, checks, "_city")
+        if let Some(res) = self.locate_global_pass(ex, 0.45, checks, "_city")? {
+            self.last_city_template_miss = None;
+            return Ok(Some(res));
+        }
+        if allow_city_template {
+            if let Some(res) = self.locate_global_city_template(ex)? {
+                self.last_city_template_miss = None;
+                return Ok(Some(res));
+            }
+            if ex.has_cyan_arrow && !self.anchor_patches_2x.is_empty() {
+                self.last_city_template_miss = Some(Instant::now());
+            }
+        }
+        Ok(None)
+    }
+
+    fn locate_global_city_template(
+        &self,
+        ex: &ExtractedMinimap,
+    ) -> Result<Option<LocateResult>, String> {
+        if self.anchor_patches_2x.is_empty() || !ex.has_cyan_arrow {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4)
+            .min(self.anchor_patches_2x.len().max(1));
+        let diam_crop = (2 * ex.r).max(1) as f64;
+
+        for &nw2 in &[24i32, 22i32, 26i32] {
+            let mut q2_mat = Mat::default();
+            imgproc::resize(
+                &ex.crop_gray,
+                &mut q2_mat,
+                Size::new(nw2, nw2),
+                0.0,
+                0.0,
+                imgproc::INTER_AREA,
+            )
+            .map_err(|e| format!("city tpl resize q2: {e}"))?;
+            let q2_bytes = mat_to_u8_vec(&q2_mat)?;
+            let tq2_hp = highpass_u8(&q2_bytes, nw2 as usize, nw2 as usize);
+
+            let mut m2_mat = Mat::default();
+            imgproc::resize(
+                &ex.mask_u8,
+                &mut m2_mat,
+                Size::new(nw2, nw2),
+                0.0,
+                0.0,
+                imgproc::INTER_NEAREST,
+            )
+            .map_err(|e| format!("city tpl resize m2: {e}"))?;
+            let tm2_bytes = mat_to_u8_vec(&m2_mat)?;
+
+            let patches = &self.anchor_patches_2x;
+            let chunk_size = (patches.len() + n_threads - 1) / n_threads;
+            let mut coarse_cands: Vec<(f64, f64, f64)> = Vec::new();
+            let mut thread_err: Option<String> = None;
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for chunk in patches.chunks(chunk_size) {
+                    let tq2_ref = &tq2_hp;
+                    let tm2_ref = &tm2_bytes;
+                    handles.push(s.spawn(move || -> Result<Vec<(f64, f64, f64)>, String> {
+                        let tq2_local = mat_from_u8_slice(tq2_ref, nw2, nw2)?;
+                        let tm2_local = mat_from_u8_slice(tm2_ref, nw2, nw2)?;
+                        let mut out = Vec::with_capacity(chunk.len());
+                        let mut res = Mat::default();
+                        for ap in chunk {
+                            if ap.w2 < nw2 || ap.h2 < nw2 {
+                                continue;
+                            }
+                            let p2_local = mat_from_u8_slice(&ap.hp2, ap.h2, ap.w2)?;
+                            imgproc::match_template(
+                                &p2_local,
+                                &tq2_local,
+                                &mut res,
+                                imgproc::TM_CCOEFF_NORMED,
+                                &tm2_local,
+                            )
+                            .map_err(|e| format!("city coarse match_template: {e}"))?;
+                            if let Some((bval, _, sub_x, sub_y, _, _)) =
+                                Self::scan_template_peak(&res, 6)?
+                            {
+                                let cx1 = ap.x0_z1 as f64 + (sub_x + nw2 as f64 * 0.5) * 2.0;
+                                let cy1 = ap.y0_z1 as f64 + (sub_y + nw2 as f64 * 0.5) * 2.0;
+                                out.push((bval, cx1, cy1));
+                            }
+                        }
+                        Ok(out)
+                    }));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(v)) => coarse_cands.extend(v),
+                        Ok(Err(e)) => {
+                            if thread_err.is_none() {
+                                thread_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if thread_err.is_none() {
+                                thread_err = Some("city coarse worker panicked".to_string());
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(e) = thread_err {
+                return Err(e);
+            }
+
+            coarse_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if coarse_cands.first().map(|c| c.0).unwrap_or(-1.0) < 0.40 {
+                continue;
+            }
+
+            let mut dedup_coarse: Vec<(f64, f64, f64)> = Vec::new();
+            for &(score, cx1, cy1) in &coarse_cands {
+                if dedup_coarse
+                    .iter()
+                    .all(|&(_, dx, dy)| (cx1 - dx).powi(2) + (cy1 - dy).powi(2) > 24.0 * 24.0)
+                {
+                    dedup_coarse.push((score, cx1, cy1));
+                    if dedup_coarse.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+
+            let base_sc = ((nw2 as f64 * 2.0) / diam_crop).clamp(0.16, 0.55);
+            let fine_scales = [
+                (base_sc * 0.93).clamp(0.16, 0.55),
+                base_sc,
+                (base_sc * 1.07).clamp(0.16, 0.55),
+            ];
+
+            // (combined, ncc, hp_corr, sc, x_z1, y_z1)
+            let mut refined: Vec<(f64, f64, f64, f64, f64, f64)> = Vec::new();
+            for &(_, cx1, cy1) in &dedup_coarse {
+                let mut best_cand: Option<(f64, f64, f64, f64, f64, f64)> = None;
+                let cx_i = cx1.round() as isize;
+                let cy_i = cy1.round() as isize;
+                for &sc in &fine_scales {
+                    let nw = ((ex.crop_gray.cols() as f64 * sc).round() as i32).max(16);
+                    let nh = ((ex.crop_gray.rows() as f64 * sc).round() as i32).max(16);
+                    let mut tq = Mat::default();
+                    imgproc::resize(
+                        &ex.crop_gray,
+                        &mut tq,
+                        Size::new(nw, nh),
+                        0.0,
+                        0.0,
+                        imgproc::INTER_AREA,
+                    )
+                    .map_err(|e| format!("city fine resize q: {e}"))?;
+                    let mut tm = Mat::default();
+                    imgproc::resize(
+                        &ex.mask_u8,
+                        &mut tm,
+                        Size::new(nw, nh),
+                        0.0,
+                        0.0,
+                        imgproc::INTER_NEAREST,
+                    )
+                    .map_err(|e| format!("city fine resize m: {e}"))?;
+
+                    let rad = 12isize;
+                    let px0 = (cx_i - (nw as isize) / 2 - rad).max(0) as usize;
+                    let py0 = (cy_i - (nh as isize) / 2 - rad).max(0) as usize;
+                    let px1 = (cx_i + (nw as isize) / 2 + rad).min(self.map_w as isize).max(0) as usize;
+                    let py1 = (cy_i + (nh as isize) / 2 + rad).min(self.map_h as isize).max(0) as usize;
+                    if px1.saturating_sub(px0) < nw as usize || py1.saturating_sub(py0) < nh as usize {
+                        continue;
+                    }
+                    let patch = self.read_map_patch(px0, py0, px1, py1)?;
+                    let mut res = Mat::default();
+                    imgproc::match_template(&patch, &tq, &mut res, imgproc::TM_CCOEFF_NORMED, &tm)
+                        .map_err(|e| format!("city fine match_template: {e}"))?;
+                    if let Some((bval, _, sub_x, sub_y, best_x, best_y)) =
+                        Self::scan_template_peak(&res, 6)?
+                    {
+                        let rx0 = best_x.clamp(0, patch.cols() - nw);
+                        let ry0 = best_y.clamp(0, patch.rows() - nh);
+                        let matched_roi = Mat::roi(&patch, Rect::new(rx0, ry0, nw, nh))
+                            .map_err(|e| format!("city matched roi: {e}"))?;
+                        let matched_mat = matched_roi
+                            .try_clone()
+                            .map_err(|e| format!("city matched clone: {e}"))?;
+                        let mp_bytes = mat_to_u8_vec(&matched_mat)?;
+                        let qp_bytes = mat_to_u8_vec(&tq)?;
+                        let mk_bytes = mat_to_u8_vec(&tm)?;
+                        let hp_corr =
+                            highpass_masked_corr(&mp_bytes, &qp_bytes, &mk_bytes, nw as usize, nh as usize);
+                        let combined = bval + 0.6 * hp_corr;
+                        let x_z1 = px0 as f64 + sub_x + nw as f64 * 0.5;
+                        let y_z1 = py0 as f64 + sub_y + nh as f64 * 0.5;
+                        let better = match best_cand {
+                            None => true,
+                            Some((cur_comb, _, _, _, _, _)) => combined > cur_comb,
+                        };
+                        if better {
+                            best_cand = Some((combined, bval, hp_corr, sc, x_z1, y_z1));
+                        }
+                    }
+                }
+                if let Some(c) = best_cand {
+                    refined.push(c);
+                }
+            }
+
+            refined.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut dedup_refined: Vec<(f64, f64, f64, f64, f64, f64)> = Vec::new();
+            for item in refined {
+                if dedup_refined
+                    .iter()
+                    .all(|d| (item.4 - d.4).powi(2) + (item.5 - d.5).powi(2) > 24.0 * 24.0)
+                {
+                    dedup_refined.push(item);
+                }
+            }
+
+            if let Some(&(_, ncc1, hp1, sc1, x_z1, y_z1)) = dedup_refined.first() {
+                let (ncc2, hp2) = dedup_refined
+                    .get(1)
+                    .map(|c| (c.1, c.2))
+                    .unwrap_or((0.0, 0.0));
+                let accepted = ncc1 >= 0.60
+                    && hp1 >= 0.35
+                    && ((hp1 >= 0.50 && (hp1 - hp2) >= 0.18)
+                        || ((ncc1 - ncc2) >= 0.10 && (hp1 - hp2) >= 0.12));
+                if accepted {
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let scale_z0 = sc1 * self.z1_to_z0;
+                    return Ok(Some(LocateResult {
+                        x_z1,
+                        y_z1,
+                        x_z0: x_z1 * self.z1_to_z0,
+                        y_z0: y_z1 * self.z1_to_z0,
+                        scale_z1: sc1,
+                        scale_z0,
+                        angle_deg: 0.0,
+                        inliers: (ncc1 * 100.0).round() as usize,
+                        total_candidates: 100,
+                        reproj_err: (1.0 - ncc1).max(0.0),
+                        minimap_center: ex.center,
+                        minimap_radius: ex.r_in,
+                        footprint_radius_z0: ex.r as f64 * scale_z0,
+                        crop_mode: ex.mode.clone(),
+                        stage: "global_city_template".to_string(),
+                        elapsed_ms,
+                        timings: LocateTimings {
+                            preprocess_ms: 0.0,
+                            sift_ms: 0.0,
+                            flann_ms: 0.0,
+                            voting_ransac_ms: elapsed_ms,
+                        },
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn locate_global_pass(
@@ -1879,7 +2415,11 @@ impl TeyvatMinimapLocator {
             }
 
             // Tier 3: Global re-localize (teleport / loading / post-menu)
-            if let Some(mut res) = self.locate_global_extracted(&ex, checks)? {
+            let allow_city = self
+                .last_city_template_miss
+                .map(|t| t.elapsed() >= Duration::from_secs(1))
+                .unwrap_or(true);
+            if let Some(mut res) = self.locate_global_extracted_inner(&ex, checks, allow_city)? {
                 res.timings.preprocess_ms += prep_ms;
                 res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 sess.last_z0 = (res.x_z0, res.y_z0);
@@ -2217,5 +2757,30 @@ mod tests {
                 .is_none(),
             "unrelated frame should be rejected"
         );
+    }
+
+    #[test]
+    fn highpass_masked_corr_separates_structure_from_smooth_gradient() {
+        let w = 32usize;
+        let h = 32usize;
+        let mask = vec![255u8; w * h];
+        let mut textured = vec![0u8; w * h];
+        let mut ramp = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let v = 128.0
+                    + 50.0 * (x as f64 * 0.55).sin()
+                    + 45.0 * (y as f64 * 0.48).cos();
+                textured[y * w + x] = v.round().clamp(0.0, 255.0) as u8;
+                ramp[y * w + x] = ((x + y) * 4).min(255) as u8;
+            }
+        }
+        let hp_tex = highpass_u8(&textured, w, h);
+        assert_eq!(hp_tex.len(), w * h);
+        let self_corr = highpass_masked_corr(&textured, &textured, &mask, w, h);
+        assert!(self_corr > 0.99, "self_corr={self_corr}");
+
+        let cross_corr = highpass_masked_corr(&ramp, &textured, &mask, w, h);
+        assert!(cross_corr.abs() < 0.25, "cross_corr={cross_corr}");
     }
 }

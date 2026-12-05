@@ -56,6 +56,31 @@ pub struct Marker {
     pub floor_id: Option<String>,
 }
 
+/// Maps `spot_kinds.json` `area_id` values to human-readable region names.
+pub fn area_name(area_id: i64) -> String {
+    match area_id {
+        1 => "Mondstadt".to_string(),
+        2 => "Liyue".to_string(),
+        3 => "Inazuma".to_string(),
+        4 => "Sumeru".to_string(),
+        8 => "Fontaine".to_string(),
+        11 => "Natlan".to_string(),
+        13 => "Nod-Krai".to_string(),
+        16 => "Snezhnaya".to_string(),
+        0 => "Khác".to_string(),
+        other => format!("Vùng #{other}"),
+    }
+}
+
+/// Sort key placing known nations in release order and `0` ("Khác") last.
+pub fn area_sort_key(area_id: i64) -> (u8, i64) {
+    match area_id {
+        0 => (2, 0),
+        id if id > 0 => (0, id),
+        id => (1, id),
+    }
+}
+
 pub struct MarkerIndex {
     cell: f64,
     grid: HashMap<(i32, i32), Vec<usize>>,

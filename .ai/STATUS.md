@@ -1,20 +1,19 @@
 # Project Status
 
-- **Updated:** 2026-12-05 22:15
-- **Branch / Focus:** `main` — Icon `.exe` sắc nét + System Tray icon khi chạy ngầm
+- **Updated:** 2026-12-05 22:58
+- **Branch / Focus:** `main` — Route điều hướng hỗ trợ Điểm dịch chuyển & Thất Thiên Thần Tượng + chỉ dẫn đỏ đặc biệt trên bong bóng
 
 ## Vừa làm xong
-- Xử lý ảnh Paimon được tải lên (khử nhiễu JPEG bằng `bilateralFilter`, upscale 2× `INTER_LANCZOS4`, làm nét Unsharp Mask, tách nền trong suốt bằng `FLOODFILL_FIXED_RANGE` và làm nét riêng cho các cỡ nhỏ) tạo ra [icons/app_icon.ico](file:///d:/Teyvat__map/icons/app_icon.ico) (7 kích thước: `16`–`256` px) và [icons/app_icon.png](file:///d:/Teyvat__map/icons/app_icon.png).
-- Nhúng icon vào `target\release\teyvat_map.exe` qua [app.rc](file:///d:/Teyvat__map/app.rc) + [build.rs](file:///d:/Teyvat__map/build.rs) (`llvm-rc`) và gắn icon cho cửa sổ chính trong [src/main.rs](file:///d:/Teyvat__map/src/main.rs).
-- Thêm module [src/tray.rs](file:///d:/Teyvat__map/src/tray.rs) dùng `Shell_NotifyIconW` (feature `Win32_UI_Shell` trong [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml)) và tích hợp vào [src/app.rs](file:///d:/Teyvat__map/src/app.rs):
-  - Hiển thị icon ở khay hệ thống (Show hidden icons) khi ứng dụng chạy, kể cả lúc thu về bong bóng/chạy ngầm.
-  - Click trái/double-click: bật hoặc khôi phục cửa sổ bản đồ; chuột phải: menu `Mở bản đồ (Ctrl+M)`, `Thu về bong bóng (Esc)`, `Thoát Teyvat Map`.
-- Đảo thứ tự ưu tiên trong [src/capture.rs](file:///d:/Teyvat__map/src/capture.rs) (`capture_hud_roi`): khi tìm thấy `HWND` của game thì ưu tiên **`PrintWindow(PW_RENDERFULLCONTENT)`** trước `DXGI` và `BitBlt`, giúp kéo bong bóng nổi đè trực tiếp lên minimap ingame mà tool vẫn quét được lớp minimap bên dưới.
-- Kiểm thử: `cargo test --release` đạt **39/39 passed**, `cargo build --release` thành công.
+- Nâng cấp [src/route.rs](file:///d:/Teyvat__map/src/route.rs) với bộ giải đường đi ngắn nhất hỗ trợ dịch chuyển (`build_shortest_route_with_teleports`, `collect_route_teleports`, `count_route_teleports`):
+  - Giữ nguyên thuật toán chọn & sắp xếp thứ tự vật phẩm như cũ (bắt đầu từ vật phẩm gần nhân vật nhất rồi nối các điểm lân cận), sau đó hậu xử lý từng chặng `A → B`: chèn Điểm dịch chuyển (`label_id = 3`) hoặc Thất Thiên Thần Tượng (`label_id = 2`) làm bước trung gian `A → C → B` khi `teleport_cost + dist(C, B) < dist(A, B)` (mặc định `DEFAULT_TELEPORT_COST = 60.0`).
+  - Điểm tele có `is_teleport = true`, hoàn thành riêng qua `auto_complete_teleport_at` (khi Live Tracker định vị tới bán kính `30.0`) hoặc `Ctrl+G` mà không ghim vào `pinned_marker_ids`; `remaining_path_length` chỉ tính quãng đi bộ.
+- Thêm màu `TELEPORT_ACCENT`/`TELEPORT_BRIGHT`/`TELEPORT_TEXT_FG` trong [src/theme.rs](file:///d:/Teyvat__map/src/theme.rs) và vẽ chỉ dẫn đỏ đặc biệt trong `paint_route_overlay`: tia/đường đứt nét đỏ phát sáng, mũi tên kép, vòng hào quang kép 4 kim cương ở mục tiêu, và mũi tên cánh đỏ + huy hiệu sao 4 cánh trên vành bong bóng chat.
+- Thêm tham số `route_use_teleports`, `route_use_statues`, `route_teleport_cost` trong [src/config.rs](file:///d:/Teyvat__map/src/config.rs), UI cấu hình & trạng thái trong [src/ui_sidebar.rs](file:///d:/Teyvat__map/src/ui_sidebar.rs), menu chuột phải trong [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), và tích hợp hoàn chỉnh vào [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
+- Kiểm thử: `cargo test --release` & `cargo build --release` thành công.
 
 ## Đang dở / Vấn đề cần lưu ý
-- Chưa test tương tác GUI trực tiếp với cửa sổ game thật (điều hướng route trên map chính + bong bóng nổi + thao tác trực tiếp trên tray icon).
+- Chưa test tương tác GUI trực tiếp với cửa sổ game thật (chỉ định tele theo route + auto-complete khi Live Tracker nhảy tới điểm dịch chuyển + quan sát chỉ dẫn đỏ trên bong bóng).
 - Còn 6 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`.
 
 ## Bước tiếp theo
-- Mở `target\release\teyvat_map.exe`, kiểm tra icon ngoài Desktop/Explorer, thu về bong bóng để kiểm tra icon trong vùng Show hidden icons, và test route + Live tracker cùng game.
+- Mở `target\release\teyvat_map.exe`, vào tab Điều Hướng để bật/tắt Điểm dịch chuyển, Thất Thiên Thần Tượng, thử tạo route và kiểm tra chỉ dẫn đỏ trên bong bóng chat trong game.

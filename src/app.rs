@@ -20,8 +20,10 @@ use crate::locator::{
     read_image_unicode, LocateResult, TeyvatMinimapLocator, TrackingSession,
 };
 use crate::route::{
-    build_shortest_route, collect_route_candidates, count_visible_unpinned_by_label,
-    paint_route_overlay, ActiveRoute, RoutePaintStyle, MAX_ROUTE_NODE_COUNT, MIN_ROUTE_NODE_COUNT,
+    build_shortest_route_with_teleports, collect_route_candidates, collect_route_teleports,
+    count_route_teleports, count_visible_unpinned_by_label, paint_route_overlay, ActiveRoute,
+    RoutePaintStyle, MAX_ROUTE_NODE_COUNT, MAX_TELEPORT_COST, MIN_ROUTE_NODE_COUNT,
+    TELEPORT_ARRIVAL_RADIUS,
 };
 use crate::theme;
 use crate::tray::{spawn_tray_icon, TrayEvent, TrayHandle};
@@ -431,6 +433,9 @@ pub struct TeyvatMapApp {
     route_only_visible_on_map: bool,
     route_node_count: usize,
     route_label_ids: HashSet<i64>,
+    route_use_teleports: bool,
+    route_use_statues: bool,
+    route_teleport_cost: f64,
     active_route: Option<ActiveRoute>,
     route_notice: Option<String>,
     regions_expanded: bool,
@@ -522,6 +527,9 @@ impl TeyvatMapApp {
         let route_node_count = settings
             .route_node_count
             .clamp(MIN_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT);
+        let route_use_teleports = settings.route_use_teleports;
+        let route_use_statues = settings.route_use_statues;
+        let route_teleport_cost = settings.route_teleport_cost.clamp(0.0, MAX_TELEPORT_COST);
         let mut shared_view =
             SharedMapView::new(settings.bubble_size, settings.bubble_pos, scan_hz);
         shared_view.show_markers = settings.show_markers;
@@ -619,6 +627,9 @@ impl TeyvatMapApp {
             route_only_visible_on_map: true,
             route_node_count,
             route_label_ids: route_label_set,
+            route_use_teleports,
+            route_use_statues,
+            route_teleport_cost,
             active_route: None,
             route_notice: None,
             regions_expanded: true,
@@ -773,6 +784,9 @@ impl TeyvatMapApp {
         let mut route_labels_vec: Vec<i64> = self.route_label_ids.iter().copied().collect();
         route_labels_vec.sort_unstable();
         self.settings.route_label_ids = route_labels_vec;
+        self.settings.route_use_teleports = self.route_use_teleports;
+        self.settings.route_use_statues = self.route_use_statues;
+        self.settings.route_teleport_cost = self.route_teleport_cost.clamp(0.0, MAX_TELEPORT_COST);
         let mut vis: Vec<i64> = self.visible_label_ids.iter().copied().collect();
         vis.sort_unstable();
         self.settings.visible_label_ids = Some(vis);
@@ -1323,10 +1337,10 @@ impl TeyvatMapApp {
     fn check_route_completion(&mut self, ctx: &egui::Context) {
         if let Some(route) = &self.active_route {
             if route.is_completed(&self.pinned_marker_ids) {
-                let total = route.total_initial_nodes;
+                let total_items = route.item_count();
                 self.active_route = None;
                 self.route_notice = Some(format!(
-                    "Hoàn thành route! Đã nhặt đủ {total}/{total} vật phẩm."
+                    "Hoàn thành route! Đã nhặt đủ {total_items}/{total_items} vật phẩm."
                 ));
                 self.sync_route_to_shared(ctx);
             }
@@ -1360,15 +1374,42 @@ impl TeyvatMapApp {
             return;
         }
 
+        let teleports = collect_route_teleports(
+            &self.markers,
+            self.route_use_teleports,
+            self.route_use_statues,
+            &self.visible_area_ids,
+            self.show_underground,
+            self.underground_depth,
+            &self.underground_data.floor_depth_by_id,
+        );
+
         let target = self
             .route_node_count
             .clamp(MIN_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT);
-        if let Some(route) = build_shortest_route(player_pos, &candidates, target) {
-            let built_len = route.total_initial_nodes;
+        if let Some(route) = build_shortest_route_with_teleports(
+            player_pos,
+            &candidates,
+            &teleports,
+            target,
+            self.route_teleport_cost,
+        ) {
+            let built_items = route.item_count();
+            let tp_steps = route.teleport_count();
             self.active_route = Some(route);
-            self.route_notice = if built_len < target {
+            self.route_notice = if built_items < target {
+                if tp_steps > 0 {
+                    Some(format!(
+                        "Đã tạo route {built_items} vật phẩm + {tp_steps} điểm dịch chuyển (chỉ có {built_items} vật phẩm hợp lệ)."
+                    ))
+                } else {
+                    Some(format!(
+                        "Đã tạo route {built_items} điểm (chỉ có {built_items} vật phẩm hợp lệ trên map)."
+                    ))
+                }
+            } else if tp_steps > 0 {
                 Some(format!(
-                    "Đã tạo route {built_len} điểm (chỉ có {built_len} vật phẩm hợp lệ trên map)."
+                    "Đã tạo route {built_items} vật phẩm (kèm {tp_steps} điểm tele rút ngắn)."
                 ))
             } else {
                 None
@@ -1396,13 +1437,20 @@ impl TeyvatMapApp {
     }
 
     fn pin_next_route_node(&mut self, ctx: &egui::Context) {
-        let next_id = self
+        let next_info = self
             .active_route
             .as_ref()
             .and_then(|r| r.next_target(&self.pinned_marker_ids))
-            .map(|(_, node)| node.marker_id);
-        if let Some(mid) = next_id {
-            if !self.pinned_marker_ids.contains(&mid) {
+            .map(|(_, node)| (node.marker_id, node.is_teleport));
+        if let Some((mid, is_tp)) = next_info {
+            if is_tp {
+                if let Some(route) = &mut self.active_route {
+                    if route.complete_next_teleport(&self.pinned_marker_ids) {
+                        self.check_route_completion(ctx);
+                        self.sync_route_to_shared(ctx);
+                    }
+                }
+            } else if !self.pinned_marker_ids.contains(&mid) {
                 self.toggle_pin_marker(mid, ctx);
             }
         }
@@ -1637,7 +1685,21 @@ impl TeyvatMapApp {
         } else {
             false
         };
-        if bubble_active {
+        let teleport_auto_done = self
+            .active_route
+            .as_mut()
+            .map(|route| {
+                route.auto_complete_teleport_at(
+                    [map_x, map_y],
+                    &self.pinned_marker_ids,
+                    TELEPORT_ARRIVAL_RADIUS,
+                )
+            })
+            .unwrap_or(false);
+        if teleport_auto_done {
+            self.check_route_completion(ctx);
+            self.sync_route_to_shared(ctx);
+        } else if bubble_active {
             ctx.request_repaint_of(bubble_viewport_id());
         }
     }
@@ -1941,24 +2003,40 @@ impl TeyvatMapApp {
             .iter()
             .filter_map(|lid| route_eligible_by_label.get(lid))
             .sum();
+        let (route_available_teleports, route_available_statues) =
+            if self.sidebar_tab == SidebarTab::Route {
+                count_route_teleports(
+                    &self.markers,
+                    &self.visible_area_ids,
+                    self.show_underground,
+                    self.underground_depth,
+                    &self.underground_data.floor_depth_by_id,
+                )
+            } else {
+                (0, 0)
+            };
         let active_route_summary = self.active_route.as_ref().map(|route| {
             let next = route.next_target(&self.pinned_marker_ids);
-            let (next_order, next_label_name) = match next {
+            let (next_order, next_label_name, next_is_teleport) = match next {
                 Some((ord, node)) => {
                     let name = self
                         .label_map
                         .get(&node.label_id)
                         .map(|l| l.name.clone())
                         .unwrap_or_else(|| format!("Điểm #{}", node.label_id));
-                    (Some(ord), name)
+                    (Some(ord), name, node.is_special_teleport_target())
                 }
-                None => (None, String::new()),
+                None => (None, String::new(), false),
             };
             SidebarRouteSummary {
                 completed: route.completed_count(&self.pinned_marker_ids),
                 total: route.total_initial_nodes,
+                item_completed: route.completed_item_count(&self.pinned_marker_ids),
+                item_total: route.item_count(),
+                teleport_steps: route.teleport_count(),
                 next_order,
                 next_label_name,
+                next_is_teleport,
                 dist_to_next: route.distance_to_next(player_pos, &self.pinned_marker_ids),
                 remaining_dist: route.remaining_path_length(player_pos, &self.pinned_marker_ids),
             }
@@ -1994,6 +2072,11 @@ impl TeyvatMapApp {
                 visible_label_ids: &self.visible_label_ids,
                 route_node_count: self.route_node_count,
                 route_label_ids: &self.route_label_ids,
+                route_use_teleports: self.route_use_teleports,
+                route_use_statues: self.route_use_statues,
+                route_teleport_cost: self.route_teleport_cost,
+                route_available_teleports,
+                route_available_statues,
                 route_eligible_by_label: &route_eligible_by_label,
                 route_eligible_total,
                 active_route: active_route_summary,
@@ -2112,6 +2195,20 @@ impl TeyvatMapApp {
                     self.route_node_count =
                         count.clamp(MIN_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT);
                     self.save_current_settings(ctx);
+                }
+                SidebarAction::ToggleRouteUseTeleports => {
+                    self.route_use_teleports = !self.route_use_teleports;
+                    self.save_current_settings(ctx);
+                }
+                SidebarAction::ToggleRouteUseStatues => {
+                    self.route_use_statues = !self.route_use_statues;
+                    self.save_current_settings(ctx);
+                }
+                SidebarAction::SetRouteTeleportCost(cost) => {
+                    if cost.is_finite() {
+                        self.route_teleport_cost = cost.clamp(0.0, MAX_TELEPORT_COST);
+                        self.save_current_settings(ctx);
+                    }
                 }
                 SidebarAction::ToggleRouteLabel(lid) => {
                     if !self.route_label_ids.remove(&lid) {

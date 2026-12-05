@@ -1,4 +1,7 @@
-use crate::route::{DEFAULT_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT, MIN_ROUTE_NODE_COUNT};
+use crate::route::{
+    DEFAULT_ROUTE_NODE_COUNT, DEFAULT_TELEPORT_COST, MAX_ROUTE_NODE_COUNT, MAX_TELEPORT_COST,
+    MIN_ROUTE_NODE_COUNT,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -58,6 +61,10 @@ fn default_route_node_count() -> usize {
     DEFAULT_ROUTE_NODE_COUNT
 }
 
+fn default_route_teleport_cost() -> f64 {
+    DEFAULT_TELEPORT_COST
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "default_true")]
@@ -102,6 +109,12 @@ pub struct UserSettings {
     pub route_node_count: usize,
     #[serde(default)]
     pub route_label_ids: Vec<i64>,
+    #[serde(default = "default_true")]
+    pub route_use_teleports: bool,
+    #[serde(default = "default_true")]
+    pub route_use_statues: bool,
+    #[serde(default = "default_route_teleport_cost")]
+    pub route_teleport_cost: f64,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -130,6 +143,9 @@ impl Default for UserSettings {
             pinned_marker_ids: Vec::new(),
             route_node_count: DEFAULT_ROUTE_NODE_COUNT,
             route_label_ids: Vec::new(),
+            route_use_teleports: true,
+            route_use_statues: true,
+            route_teleport_cost: DEFAULT_TELEPORT_COST,
             extra: serde_json::Map::new(),
         }
     }
@@ -151,6 +167,10 @@ impl UserSettings {
         self.route_node_count = self
             .route_node_count
             .clamp(MIN_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT);
+        if !self.route_teleport_cost.is_finite() {
+            self.route_teleport_cost = DEFAULT_TELEPORT_COST;
+        }
+        self.route_teleport_cost = self.route_teleport_cost.clamp(0.0, MAX_TELEPORT_COST);
         self
     }
 }
@@ -318,15 +338,24 @@ mod tests {
         assert!(!parsed.show_debug_hud);
         assert!(parsed.show_pinned_markers);
         assert!(parsed.pinned_marker_ids.is_empty());
+        assert!(parsed.route_use_teleports);
+        assert!(parsed.route_use_statues);
+        assert!((parsed.route_teleport_cost - DEFAULT_TELEPORT_COST).abs() < 1e-6);
 
         let tmp = std::env::temp_dir().join("teyvat_pinned_roundtrip_test.json");
         let mut with_pins = UserSettings::default();
         with_pins.show_pinned_markers = false;
         with_pins.pinned_marker_ids = vec![163, 100810];
+        with_pins.route_use_teleports = false;
+        with_pins.route_use_statues = true;
+        with_pins.route_teleport_cost = 95.0;
         save_user_settings_to(&tmp, &with_pins);
         let reloaded = load_user_settings_from(&tmp);
         let _ = std::fs::remove_file(&tmp);
         assert!(!reloaded.show_pinned_markers);
         assert_eq!(reloaded.pinned_marker_ids, vec![163, 100810]);
+        assert!(!reloaded.route_use_teleports);
+        assert!(reloaded.route_use_statues);
+        assert!((reloaded.route_teleport_cost - 95.0).abs() < 1e-6);
     }
 }

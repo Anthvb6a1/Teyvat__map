@@ -4,7 +4,9 @@ use crate::config::{
 use crate::data::{
     marker_matches_underground_filter, Marker, MarkerIndex, UndergroundData,
 };
-use crate::route::{paint_route_overlay, ActiveRoute, RoutePaintStyle};
+use crate::route::{
+    paint_route_overlay, ActiveRoute, RoutePaintStyle, STATUE_OF_SEVEN_LABEL_ID,
+};
 use crate::theme;
 use eframe::egui::{
     self, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2,
@@ -352,7 +354,9 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
                         (
                             r.completed_count(&st.pinned_marker_ids),
                             r.total_initial_nodes,
-                            r.next_target(&st.pinned_marker_ids).map(|(ord, _)| ord),
+                            r.next_target(&st.pinned_marker_ids).map(|(ord, node)| {
+                                (ord, node.is_special_teleport_target(), node.label_id)
+                            }),
                         )
                     });
                     (st.is_live, st.scan_hz, st.bubble_diameter, rp)
@@ -365,21 +369,39 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
                 );
                 theme::draw_ornate_divider(ui);
 
-                if let Some((done, total, next_ord)) = route_progress {
+                if let Some((done, total, next_info)) = route_progress {
                     ui.label(
                         egui::RichText::new(format!("Route điều hướng: {done}/{total}"))
                             .size(11.5)
                             .strong()
                             .color(theme::ANEMO_ACCENT),
                     );
-                    if let Some(ord) = next_ord {
+                    if let Some((ord, is_tp, label_id)) = next_info {
+                        if is_tp {
+                            let tp_name = if label_id == STATUE_OF_SEVEN_LABEL_ID {
+                                "Thất Thiên Thần Tượng"
+                            } else {
+                                "Điểm dịch chuyển"
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("Dịch chuyển tới #{ord}: {tp_name}"))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme::TELEPORT_TEXT_FG),
+                            );
+                        }
+                        let btn_text = if is_tp {
+                            format!("Đã tới điểm tele #{ord} (Ctrl+G)")
+                        } else {
+                            format!("Đã nhặt mục tiêu #{ord} (Ctrl+G)")
+                        };
+                        let btn_color = if is_tp {
+                            theme::TELEPORT_TEXT_FG
+                        } else {
+                            theme::GOLD_BRIGHT
+                        };
                         if ui
-                            .button(
-                                egui::RichText::new(format!(
-                                    "Đã nhặt mục tiêu #{ord} (Ctrl+G)"
-                                ))
-                                .color(theme::GOLD_BRIGHT),
-                            )
+                            .button(egui::RichText::new(btn_text).color(btn_color))
                             .clicked()
                         {
                             shared_clone
@@ -860,6 +882,8 @@ mod tests {
                     x: 130.0,
                     y: 110.0,
                     underground: false,
+                    is_teleport: false,
+                    completed: false,
                 },
                 crate::route::RouteNode {
                     marker_id: 2,
@@ -867,6 +891,8 @@ mod tests {
                     x: 400.0,
                     y: 120.0,
                     underground: false,
+                    is_teleport: false,
+                    completed: false,
                 },
             ],
             total_initial_nodes: 2,

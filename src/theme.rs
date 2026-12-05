@@ -40,6 +40,9 @@ pub const STATUS_INFO_BG: Color32 = Color32::from_rgb(32, 46, 62);
 pub const STATUS_INFO_FG: Color32 = Color32::from_rgb(163, 213, 245);
 
 pub const ANEMO_ACCENT: Color32 = Color32::from_rgb(90, 200, 184);
+pub const TELEPORT_ACCENT: Color32 = Color32::from_rgb(244, 63, 63);
+pub const TELEPORT_BRIGHT: Color32 = Color32::from_rgb(255, 205, 205);
+pub const TELEPORT_TEXT_FG: Color32 = Color32::from_rgb(255, 138, 138);
 
 // ---------------------------------------------------------------------------
 // Radii & Icon Sizing

@@ -1,10 +1,10 @@
 use crate::config::{MAX_SCAN_HZ, MIN_SCAN_HZ};
-use crate::route::{MAX_ROUTE_NODE_COUNT, MIN_ROUTE_NODE_COUNT};
+use crate::route::{MAX_ROUTE_NODE_COUNT, MAX_TELEPORT_COST, MIN_ROUTE_NODE_COUNT};
 use crate::theme::{
     self, VectorIcon, ANEMO_ACCENT, BG_PANEL, BG_SURFACE, BG_SURFACE_ACTIVE, BG_SURFACE_HOVER,
     BG_VOID, BORDER_SUBTLE, GOLD_BRIGHT, GOLD_MUTED, GOLD_PRIMARY, STATUS_ERR_BG, STATUS_ERR_FG,
     STATUS_INFO_BG, STATUS_INFO_FG, STATUS_LIVE_BG, STATUS_LIVE_FG, STATUS_WARN_BG, STATUS_WARN_FG,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TELEPORT_ACCENT, TELEPORT_TEXT_FG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use eframe::egui::{
     self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2,
@@ -22,8 +22,12 @@ pub enum SidebarTab {
 pub struct SidebarRouteSummary {
     pub completed: usize,
     pub total: usize,
+    pub item_completed: usize,
+    pub item_total: usize,
+    pub teleport_steps: usize,
     pub next_order: Option<usize>,
     pub next_label_name: String,
+    pub next_is_teleport: bool,
     pub dist_to_next: Option<f64>,
     pub remaining_dist: f64,
 }
@@ -90,6 +94,11 @@ pub struct SidebarState<'a> {
     pub visible_label_ids: &'a HashSet<i64>,
     pub route_node_count: usize,
     pub route_label_ids: &'a HashSet<i64>,
+    pub route_use_teleports: bool,
+    pub route_use_statues: bool,
+    pub route_teleport_cost: f64,
+    pub route_available_teleports: usize,
+    pub route_available_statues: usize,
     pub route_eligible_by_label: &'a HashMap<i64, usize>,
     pub route_eligible_total: usize,
     pub active_route: Option<SidebarRouteSummary>,
@@ -119,6 +128,9 @@ pub enum SidebarAction {
     TogglePinnedMarkers,
     SearchChanged,
     SetRouteNodeCount(usize),
+    ToggleRouteUseTeleports,
+    ToggleRouteUseStatues,
+    SetRouteTeleportCost(f64),
     ToggleRouteLabel(i64),
     ToggleRouteGroupLabels(String),
     SyncRouteLabelsFromVisible,
@@ -834,9 +846,19 @@ fn draw_route_tab(
         } else {
             0.0
         };
+        let card_bg = if summary.next_is_teleport {
+            Color32::from_rgb(48, 24, 30)
+        } else {
+            Color32::from_rgb(24, 42, 46)
+        };
+        let card_accent = if summary.next_is_teleport {
+            TELEPORT_ACCENT
+        } else {
+            ANEMO_ACCENT
+        };
         egui::Frame::NONE
-            .fill(Color32::from_rgb(24, 42, 46))
-            .stroke(Stroke::new(1.2, ANEMO_ACCENT))
+            .fill(card_bg)
+            .stroke(Stroke::new(1.2, card_accent))
             .corner_radius(CornerRadius::same(theme::RADIUS_MD))
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -845,22 +867,31 @@ fn draw_route_tab(
                         egui::RichText::new("Route Đang Hoạt Động")
                             .size(12.5)
                             .strong()
-                            .color(ANEMO_ACCENT),
+                            .color(if summary.next_is_teleport {
+                                TELEPORT_TEXT_FG
+                            } else {
+                                ANEMO_ACCENT
+                            }),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let badge_text = if summary.teleport_steps > 0 {
+                            format!(
+                                "{}/{} (+{} tele)",
+                                summary.item_completed, summary.item_total, summary.teleport_steps
+                            )
+                        } else {
+                            format!("{} / {}", summary.completed, summary.total)
+                        };
                         egui::Frame::NONE
                             .fill(BG_VOID)
                             .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
                             .inner_margin(egui::Margin::symmetric(7, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} / {}",
-                                        summary.completed, summary.total
-                                    ))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(GOLD_BRIGHT),
+                                    egui::RichText::new(badge_text)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(GOLD_BRIGHT),
                                 );
                             });
                     });
@@ -878,26 +909,54 @@ fn draw_route_tab(
                         Vec2::new((bar_rect.width() * ratio).max(4.0), bar_rect.height()),
                     );
                     ui.painter()
-                        .rect_filled(fill_rect, CornerRadius::same(3), ANEMO_ACCENT);
+                        .rect_filled(fill_rect, CornerRadius::same(3), card_accent);
                 }
 
                 ui.add_space(5.0);
                 if let Some(order) = summary.next_order {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Kế tiếp #{order}: {}",
-                            truncate_chars(&summary.next_label_name, 26)
-                        ))
-                        .size(11.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                    );
-                    let dist_text = match summary.dist_to_next {
-                        Some(d) => format!(
+                    ui.horizontal(|ui| {
+                        if summary.next_is_teleport {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgb(92, 26, 32))
+                                .stroke(Stroke::new(1.0, TELEPORT_ACCENT))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("TELE")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(TELEPORT_TEXT_FG),
+                                    );
+                                });
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Kế tiếp #{order}: {}",
+                                truncate_chars(&summary.next_label_name, 22)
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(if summary.next_is_teleport {
+                                TELEPORT_TEXT_FG
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        );
+                    });
+                    let dist_text = match (summary.next_is_teleport, summary.dist_to_next) {
+                        (true, Some(d)) => format!(
+                            "Dịch chuyển tới đây (cách ~{:.0}) · Đi bộ còn lại: {:.0}",
+                            d, summary.remaining_dist
+                        ),
+                        (true, None) => {
+                            format!("Dịch chuyển tới điểm này · Đi bộ còn lại: {:.0}", summary.remaining_dist)
+                        }
+                        (false, Some(d)) => format!(
                             "Cách nhân vật: {:.0} · Quãng còn lại: {:.0}",
                             d, summary.remaining_dist
                         ),
-                        None => format!("Quãng đường còn lại: {:.0}", summary.remaining_dist),
+                        (false, None) => format!("Quãng đường còn lại: {:.0}", summary.remaining_dist),
                     };
                     ui.label(
                         egui::RichText::new(dist_text)
@@ -922,9 +981,14 @@ fn draw_route_tab(
                     {
                         actions.push(SidebarAction::FocusNextRouteNode);
                     }
+                    let done_btn_label = if summary.next_is_teleport {
+                        "Đã tele (Ctrl+G)"
+                    } else {
+                        "Đã nhặt (Ctrl+G)"
+                    };
                     if action_button(
                         ui,
-                        "Đã nhặt (Ctrl+G)",
+                        done_btn_label,
                         true,
                         false,
                         Vec2::new(w_third, 26.0),
@@ -1045,6 +1109,99 @@ fn draw_route_tab(
                     }
                 }
             });
+
+            ui.add_space(7.0);
+            ui.label(
+                egui::RichText::new("Điểm dịch chuyển hỗ trợ rút ngắn đường")
+                    .size(11.5)
+                    .strong()
+                    .color(GOLD_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let half_w = ((ui.available_width() - 6.0) * 0.5).max(100.0);
+                let tp_label = if state.route_available_teleports > 0 {
+                    format!("Điểm dịch chuyển ({})", state.route_available_teleports)
+                } else {
+                    "Điểm dịch chuyển".to_owned()
+                };
+                if action_button(
+                    ui,
+                    &tp_label,
+                    state.route_use_teleports,
+                    false,
+                    Vec2::new(half_w, 25.0),
+                    true,
+                )
+                .on_hover_text("Cho phép tele tới Điểm dịch chuyển gần vật phẩm để rút ngắn lộ trình")
+                .clicked()
+                {
+                    actions.push(SidebarAction::ToggleRouteUseTeleports);
+                }
+                let st_label = if state.route_available_statues > 0 {
+                    format!("Thất Thiên Tượng ({})", state.route_available_statues)
+                } else {
+                    "Thất Thiên Tượng".to_owned()
+                };
+                if action_button(
+                    ui,
+                    &st_label,
+                    state.route_use_statues,
+                    false,
+                    Vec2::new(half_w, 25.0),
+                    true,
+                )
+                .on_hover_text("Cho phép tele tới Thất Thiên Thần Tượng để rút ngắn lộ trình")
+                .clicked()
+                {
+                    actions.push(SidebarAction::ToggleRouteUseStatues);
+                }
+            });
+
+            if state.route_use_teleports || state.route_use_statues {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Phạt tele:")
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .on_hover_text(
+                        "Khoảng cách quy đổi cho 1 lần dịch chuyển (giá trị nhỏ = ưu tiên tele nhiều hơn, 0 = bỏ qua thời gian loading)",
+                    );
+                    let mut cost_val = state.route_teleport_cost;
+                    let drag = ui.add(
+                        egui::DragValue::new(&mut cost_val)
+                            .range(0.0..=MAX_TELEPORT_COST)
+                            .speed(2.0)
+                            .fixed_decimals(0),
+                    );
+                    if drag.changed() {
+                        actions.push(SidebarAction::SetRouteTeleportCost(
+                            cost_val.clamp(0.0, MAX_TELEPORT_COST),
+                        ));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (lbl, val) in [("Xa", 140.0f64), ("Chuẩn", 60.0), ("Gần", 0.0)] {
+                            let selected = (state.route_teleport_cost - val).abs() < 1.0;
+                            if action_button(
+                                ui,
+                                lbl,
+                                selected,
+                                false,
+                                Vec2::new(44.0, 22.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(SidebarAction::SetRouteTeleportCost(val));
+                            }
+                        }
+                    });
+                });
+            }
 
             ui.add_space(6.0);
             ui.label(
@@ -1801,13 +1958,22 @@ mod tests {
                     visible_label_ids: &visible_labels,
                     route_node_count: 15,
                     route_label_ids: &route_labels,
+                    route_use_teleports: true,
+                    route_use_statues: true,
+                    route_teleport_cost: 60.0,
+                    route_available_teleports: 120,
+                    route_available_statues: 16,
                     route_eligible_by_label: &route_eligible,
                     route_eligible_total: 3,
                     active_route: Some(SidebarRouteSummary {
                         completed: 1,
                         total: 3,
+                        item_completed: 1,
+                        item_total: 2,
+                        teleport_steps: 1,
                         next_order: Some(2),
-                        next_label_name: "Hoa Cecilia".to_owned(),
+                        next_label_name: "Điểm dịch chuyển".to_owned(),
+                        next_is_teleport: tab == SidebarTab::Route,
                         dist_to_next: Some(42.0),
                         remaining_dist: 120.0,
                     }),

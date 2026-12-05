@@ -3,6 +3,7 @@ use crate::config::{
 };
 use crate::data::{Marker, MarkerIndex};
 use crate::locator::{shortest_angle_diff, wrap_angle_rad};
+use crate::theme;
 use eframe::egui::{
     self, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2,
     ViewportBuilder, ViewportCommand, ViewportId,
@@ -403,22 +404,40 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
                     (st.is_live, st.scan_hz, st.bubble_diameter)
                 };
 
-                if ui.button("Mở bản đồ đầy đủ").clicked() {
+                ui.label(
+                    egui::RichText::new("La Bàn Teyvat")
+                        .font(theme::serif_font(14.0))
+                        .color(theme::GOLD_BRIGHT),
+                );
+                theme::draw_ornate_divider(ui);
+
+                if ui
+                    .button(egui::RichText::new("Mở bản đồ đầy đủ").color(theme::TEXT_PRIMARY))
+                    .clicked()
+                {
                     shared_clone.lock().unwrap().commands.push(AppCommand::RestoreFromBubble);
                     wake_root = true;
                     ui.close();
                 }
                 let live_label = if is_live {
-                    "✓ Theo dõi live [L]"
+                    "Đang theo dõi live [L]"
                 } else {
-                    "  Theo dõi live [L]"
+                    "Theo dõi live [L]"
                 };
-                if ui.button(live_label).clicked() {
+                let live_text = egui::RichText::new(live_label).color(if is_live {
+                    theme::STATUS_LIVE_FG
+                } else {
+                    theme::TEXT_PRIMARY
+                });
+                if ui.button(live_text).clicked() {
                     shared_clone.lock().unwrap().commands.push(AppCommand::ToggleLive);
                     wake_root = true;
                     ui.close();
                 }
-                if ui.button("Đặt lại vùng vòng vàng (1:1)").clicked() {
+                if ui
+                    .button("Đặt lại vùng thu phóng (1:1)")
+                    .clicked()
+                {
                     shared_clone.lock().unwrap().bubble_zoom_factor = 1.0;
                     ui.close();
                 }
@@ -503,9 +522,9 @@ fn paint_bubble_contents(
     painter.circle_filled(
         center_ui + Vec2::new(0.0, 1.0),
         bubble_r + 3.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+        Color32::from_rgba_unmultiplied(10, 12, 18, 150),
     );
-    painter.circle_filled(center_ui, bubble_r, Color32::from_rgb(15, 18, 25));
+    painter.circle_filled(center_ui, bubble_r, theme::BG_VOID);
 
     let mut st = shared.lock().unwrap();
     let world_center = st.player_pos.unwrap_or(st.center);
@@ -561,7 +580,7 @@ fn paint_bubble_contents(
                 if let Some((tex_id, uv)) = fb_info {
                     painter.image(tex_id, tile_rect, uv, Color32::WHITE);
                 } else {
-                    painter.rect_filled(tile_rect, CornerRadius::ZERO, Color32::from_rgb(25, 30, 40));
+                    painter.rect_filled(tile_rect, CornerRadius::ZERO, theme::BG_PANEL);
                 }
                 missing_tiles.push((tx, ty, tz));
             }
@@ -694,26 +713,60 @@ fn paint_bubble_contents(
         Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 235)),
     );
 
-    // Yellow outer footprint ring
+    // Antique-gold compass bezel
     painter.circle_stroke(
         center_ui,
         bubble_r,
-        Stroke::new(4.2, Color32::from_rgba_unmultiplied(15, 23, 42, 230)),
+        Stroke::new(4.8, Color32::from_rgba_unmultiplied(16, 18, 26, 240)),
     );
     painter.circle_stroke(
         center_ui,
         bubble_r,
-        Stroke::new(2.4, Color32::from_rgba_unmultiplied(250, 204, 21, 240)),
+        Stroke::new(2.5, theme::GOLD_PRIMARY),
     );
+    painter.circle_stroke(
+        center_ui,
+        bubble_r - 3.6,
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(
+                theme::GOLD_MUTED.r(),
+                theme::GOLD_MUTED.g(),
+                theme::GOLD_MUTED.b(),
+                190,
+            ),
+        ),
+    );
+
+    // Cardinal bezel ticks; the north tick is replaced by the compass pointer.
+    for direction in [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0)] {
+        painter.line_segment(
+            [
+                center_ui + direction * (bubble_r - 4.0),
+                center_ui + direction * (bubble_r + 1.0),
+            ],
+            Stroke::new(1.3, theme::GOLD_PRIMARY),
+        );
+    }
+
+    let north = center_ui + Vec2::new(0.0, -bubble_r);
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(north.x, north.y - 5.5),
+            Pos2::new(north.x + 5.5, north.y),
+            Pos2::new(north.x, north.y + 5.5),
+            Pos2::new(north.x - 5.5, north.y),
+        ],
+        theme::BG_VOID,
+        Stroke::new(1.0, theme::GOLD_PRIMARY),
+    ));
+    theme::draw_diamond(painter, north, 3.0, theme::GOLD_BRIGHT);
 
     if st.is_live {
         let dot = center_ui + Vec2::new((bubble_r - 1.0) * 0.7071, -(bubble_r - 1.0) * 0.7071);
-        painter.circle(
-            dot,
-            5.0,
-            Color32::from_rgb(34, 197, 94),
-            Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 23, 42, 245)),
-        );
+        painter.circle_filled(dot, 5.6, theme::BG_VOID);
+        painter.circle_stroke(dot, 5.6, Stroke::new(1.2, theme::GOLD_PRIMARY));
+        painter.circle_filled(dot, 3.3, theme::STATUS_LIVE_FG);
     }
     (had_missing, animating_cam)
 }
@@ -759,5 +812,19 @@ mod tests {
             }
         }
         assert!(converged, "heading smoothing should converge and stop repainting");
+    }
+
+    #[test]
+    fn paint_bubble_contents_runs_headlessly_and_produces_shapes() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Mutex::new(SharedMapView::new(220.0, None, 2.0)));
+        let output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let _ = paint_bubble_contents(ui.painter(), rect, 6.0, &shared, 1.0 / 60.0);
+            });
+        });
+
+        assert!(!output.shapes.is_empty(), "expected bubble painting to produce shapes");
     }
 }

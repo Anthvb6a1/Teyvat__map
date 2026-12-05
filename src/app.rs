@@ -11,18 +11,27 @@ use crate::config::{
 };
 use crate::data::{
     area_name, area_sort_key, fetch_anchors, fetch_map_meta, load_color_image_from_path,
-    load_or_fetch_underground_marker, load_spot_kinds, Anchor, AssetResult, AssetWorkerPool,
-    LabelInfo, MapMeta, Marker, MarkerIndex,
+    load_or_fetch_underground_marker, load_spot_kinds, parent_category_name,
+    parent_category_sort_key, Anchor, AssetResult, AssetWorkerPool, LabelInfo, MapMeta, Marker,
+    MarkerIndex,
 };
 use crate::locator::{
     build_index_from_tiles, collect_leaf_anchor_boxes, locator_z0_to_map_xy, mat_from_bgr_bytes,
     read_image_unicode, LocateResult, TeyvatMinimapLocator, TrackingSession,
 };
+use crate::theme;
+use crate::ui_overlay::{
+    draw_genshin_tooltip, draw_map_overlays, paint_genshin_anchor, MapOverlayState,
+    MarkerTooltipInfo, OverlayAction,
+};
+use crate::ui_sidebar::{
+    draw_genshin_sidebar, LocatorBadgeState, SidebarAction, SidebarAreaItem, SidebarFilterGroup,
+    SidebarFilterItem, SidebarState, SidebarTab,
+};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Key, Margin, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
-    ViewportCommand,
+    self, Color32, ColorImage, CornerRadius, Key, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2, ViewportCommand,
 };
 use image::{imageops::FilterType, Rgba, RgbaImage};
 use opencv::prelude::MatTraitConst;
@@ -61,46 +70,6 @@ enum LocatorState {
     Missing,
     Building,
     Error,
-}
-
-#[derive(Clone)]
-struct FilterItem {
-    label_id: i64,
-    name: String,
-    search_name: String,
-    count: usize,
-    parent_key: String,
-}
-
-#[derive(Clone)]
-struct AreaItem {
-    area_id: i64,
-    name: String,
-    count: usize,
-}
-
-pub fn setup_vietnamese_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-    ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("win_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.insert(0, "win_ui".to_owned());
-            }
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
-                fam.push("win_ui".to_owned());
-            }
-            break;
-        }
-    }
-    ctx.set_fonts(fonts);
 }
 
 fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> [u8; 3] {
@@ -251,7 +220,6 @@ fn marker_icon_center_and_radius(
 pub struct TeyvatMapApp {
     base_dir: PathBuf,
     explicit_index_dir: Option<PathBuf>,
-    force_refresh: bool,
     settings: UserSettings,
 
     meta: MapMeta,
@@ -279,9 +247,15 @@ pub struct TeyvatMapApp {
     all_marker_label_ids: HashSet<i64>,
     visible_area_ids: HashSet<i64>,
     all_area_ids: HashSet<i64>,
-    area_items: Vec<AreaItem>,
-    filter_groups: Vec<(String, Vec<FilterItem>)>,
+    area_items: Vec<SidebarAreaItem>,
+    filter_groups: Vec<SidebarFilterGroup>,
     filter_search: String,
+    sidebar_open: bool,
+    sidebar_tab: SidebarTab,
+    collapsed_groups: HashSet<String>,
+    regions_expanded: bool,
+    show_debug_hud: bool,
+    overlay_pointer_hit: bool,
 
     anchors_parent: Vec<Anchor>,
     anchors_child: Vec<Anchor>,
@@ -344,12 +318,8 @@ impl TeyvatMapApp {
         force_refresh: bool,
         index_dir: Option<PathBuf>,
     ) -> Self {
-        setup_vietnamese_fonts(&cc.egui_ctx);
-        let mut style = (*cc.egui_ctx.style_of(egui::Theme::Dark)).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(17, 24, 33);
-        cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        theme::setup_genshin_fonts(&cc.egui_ctx);
+        theme::apply_genshin_theme(&cc.egui_ctx);
 
         let base = base_dir();
         let settings = load_user_settings();
@@ -413,7 +383,6 @@ impl TeyvatMapApp {
         let mut app = Self {
             base_dir: base,
             explicit_index_dir: index_dir,
-            force_refresh,
             auto_bubble_enabled: settings.auto_bubble,
             bubble_size: settings.bubble_size,
             show_markers: settings.show_markers,
@@ -421,6 +390,12 @@ impl TeyvatMapApp {
             show_anchors: settings.show_anchors,
             follow_player: settings.follow_player,
             filter_search: settings.filter_search.clone(),
+            sidebar_open: settings.sidebar_open,
+            sidebar_tab: SidebarTab::Markers,
+            collapsed_groups: HashSet::new(),
+            regions_expanded: true,
+            show_debug_hud: settings.show_debug_hud,
+            overlay_pointer_hit: false,
             settings,
             meta: MapMeta::default(),
             meta_loaded: false,
@@ -540,6 +515,8 @@ impl TeyvatMapApp {
         self.settings.zoom = Some(self.zoom);
         self.settings.center = Some(self.center);
         self.settings.filter_search = self.filter_search.clone();
+        self.settings.sidebar_open = self.sidebar_open;
+        self.settings.show_debug_hud = self.show_debug_hud;
         let mut vis: Vec<i64> = self.visible_label_ids.iter().copied().collect();
         vis.sort_unstable();
         self.settings.visible_label_ids = Some(vis);
@@ -614,9 +591,9 @@ impl TeyvatMapApp {
                         *area_counts.entry(m.area_id).or_default() += 1;
                     }
                     self.all_area_ids = area_counts.keys().copied().collect();
-                    let mut areas: Vec<AreaItem> = area_counts
+                    let mut areas: Vec<SidebarAreaItem> = area_counts
                         .into_iter()
-                        .map(|(area_id, count)| AreaItem {
+                        .map(|(area_id, count)| SidebarAreaItem {
                             area_id,
                             name: area_name(area_id),
                             count,
@@ -942,37 +919,44 @@ impl TeyvatMapApp {
                 *counts.entry(m.label_id).or_default() += 1;
             }
         }
-        let mut groups: BTreeMap<(u8, i64, String), Vec<FilterItem>> = BTreeMap::new();
+        let mut groups: BTreeMap<((u8, i64), &'static str), (String, Vec<SidebarFilterItem>)> =
+            BTreeMap::new();
         for (&lid, info) in &self.label_map {
             let count = *counts.get(&lid).unwrap_or(&0);
             if count == 0 {
                 continue;
             }
-            let key = match info.parent_id {
-                Some(pid) => (0, pid, pid.to_string()),
-                None => (1, 0, "Không rõ".to_string()),
+            let title = parent_category_name(info.parent_id);
+            let sort_key = parent_category_sort_key(info.parent_id);
+            let group_key = match info.parent_id {
+                Some(pid) => pid.to_string(),
+                None => "none".to_string(),
             };
             let name = if info.name.is_empty() {
                 format!("ID {lid}")
             } else {
                 info.name.clone()
             };
-            groups.entry(key).or_default().push(FilterItem {
+            let entry = groups
+                .entry((sort_key, title))
+                .or_insert_with(|| (group_key, Vec::new()));
+            entry.1.push(SidebarFilterItem {
                 label_id: lid,
                 search_name: name.to_lowercase(),
                 name,
                 count,
-                parent_key: match info.parent_id {
-                    Some(pid) => pid.to_string(),
-                    None => "Không rõ".to_string(),
-                },
+                parent_key: title.to_string(),
             });
         }
         self.filter_groups = groups
             .into_iter()
-            .map(|((_, _, pname), mut items)| {
+            .map(|((_, title), (group_key, mut items))| {
                 items.sort_by_key(|it| it.label_id);
-                (pname, items)
+                SidebarFilterGroup {
+                    group_key,
+                    title: title.to_string(),
+                    items,
+                }
             })
             .collect();
     }
@@ -1256,477 +1240,141 @@ impl TeyvatMapApp {
     }
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+        if !self.sidebar_open {
+            return;
+        }
         let ctx = &ui.ctx().clone();
-        egui::Panel::left("sidebar")
-            .exact_size(336.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(17, 24, 33))
-                    .inner_margin(Margin::symmetric(12, 12)),
-            )
-            .show(ui, |ui| {
-                // --- Locator section ---
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Định vị nhân vật")
-                            .size(16.0)
-                            .strong()
-                            .color(Color32::from_rgb(243, 246, 251)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let is_live = self.live_tracker.is_some();
-                        let (badge_text, bg, fg) = if is_live {
-                            (
-                                "LIVE",
-                                Color32::from_rgb(20, 83, 45),
-                                Color32::from_rgb(134, 239, 172),
-                            )
-                        } else {
-                            match self.locator_state {
-                                LocatorState::Ready => (
-                                    "SẴN SÀNG",
-                                    Color32::from_rgb(23, 75, 85),
-                                    Color32::from_rgb(226, 251, 255),
-                                ),
-                                LocatorState::Building => (
-                                    "ĐANG TẠO",
-                                    Color32::from_rgb(66, 32, 6),
-                                    Color32::from_rgb(253, 224, 71),
-                                ),
-                                LocatorState::Missing => (
-                                    "THIẾU INDEX",
-                                    Color32::from_rgb(69, 26, 3),
-                                    Color32::from_rgb(253, 186, 116),
-                                ),
-                                LocatorState::Error => (
-                                    "LỖI",
-                                    Color32::from_rgb(69, 10, 10),
-                                    Color32::from_rgb(252, 165, 165),
-                                ),
-                                LocatorState::Loading => (
-                                    "ĐANG NẠP",
-                                    Color32::from_rgb(27, 40, 53),
-                                    Color32::from_rgb(147, 197, 253),
-                                ),
-                            }
-                        };
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(badge_text).size(10.0).strong().color(fg));
-                            });
-                    });
-                });
+        let is_live = self.live_tracker.is_some();
+        let locator_ready = self.locator.is_some() && self.locator_state == LocatorState::Ready;
+        let badge_state = if is_live {
+            LocatorBadgeState::Live
+        } else {
+            match self.locator_state {
+                LocatorState::Loading => LocatorBadgeState::Loading,
+                LocatorState::Ready => LocatorBadgeState::Ready,
+                LocatorState::Missing => LocatorBadgeState::Missing,
+                LocatorState::Building => LocatorBadgeState::Building,
+                LocatorState::Error => LocatorBadgeState::Error,
+            }
+        };
+        let has_player = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.player_pos)
+            .is_some();
+        let visible_markers_count: usize = self
+            .markers
+            .iter()
+            .filter(|m| {
+                self.visible_label_ids.contains(&m.label_id)
+                    && self.visible_area_ids.contains(&m.area_id)
+            })
+            .count();
+        let selected_labels_count = self
+            .filter_groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .filter(|it| self.visible_label_ids.contains(&it.label_id))
+            .count();
+        let total_labels_count: usize = self.filter_groups.iter().map(|g| g.items.len()).sum();
 
-                ui.add_space(6.0);
-                let is_ready = self.locator.is_some() && self.locator_state == LocatorState::Ready;
-                let is_live = self.live_tracker.is_some();
-                let has_player = self
-                    .shared
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.player_pos)
-                    .is_some();
+        let actions = {
+            let mut state = SidebarState {
+                active_tab: &mut self.sidebar_tab,
+                filter_search: &mut self.filter_search,
+                collapsed_groups: &mut self.collapsed_groups,
+                regions_expanded: &mut self.regions_expanded,
+                badge_state,
+                locator_ready,
+                is_live,
+                follow_player: self.follow_player,
+                has_player,
+                single_locate_busy: self.single_locate_busy,
+                auto_bubble_enabled: self.auto_bubble_enabled,
+                scan_hz: self.scan_hz,
+                locator_status_text: &self.locator_status_text,
+                visible_markers_count,
+                selected_labels_count,
+                total_labels_count,
+                area_items: &self.area_items,
+                visible_area_ids: &self.visible_area_ids,
+                filter_groups: &self.filter_groups,
+                visible_label_ids: &self.visible_label_ids,
+                sidebar_icon_textures: &self.sidebar_icon_textures,
+            };
+            draw_genshin_sidebar(ui, &mut state)
+        };
 
-                let half_w = (ui.available_width() - 6.0) * 0.5;
-                ui.horizontal(|ui| {
-                    let live_btn = egui::Button::new(if is_live {
-                        "Dừng live [L]"
-                    } else {
-                        "Theo dõi live [L]"
-                    })
-                    .min_size(Vec2::new(half_w, 28.0))
-                    .fill(if is_live {
-                        Color32::from_rgb(20, 83, 45)
-                    } else {
-                        Color32::from_rgb(28, 39, 51)
-                    });
-                    if ui.add_enabled(is_ready, live_btn).clicked() {
-                        self.toggle_live_tracking(ctx);
-                    }
-
-                    let follow_btn = egui::Button::new("Bám camera [F]")
-                        .min_size(Vec2::new(half_w, 28.0))
-                        .fill(if self.follow_player {
-                            Color32::from_rgb(30, 58, 95)
-                        } else {
-                            Color32::from_rgb(28, 39, 51)
-                        });
-                    if ui.add(follow_btn).clicked() {
-                        self.follow_player = !self.follow_player;
-                        if self.follow_player {
-                            self.focus_player();
-                        }
-                        self.save_current_settings(ctx);
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let img_btn =
-                        egui::Button::new("Định vị ảnh...").min_size(Vec2::new(half_w, 28.0));
-                    if ui
-                        .add_enabled(is_ready && !self.single_locate_busy, img_btn)
-                        .on_hover_text("Chọn ảnh chụp màn hình hoặc minimap (hoặc Ctrl+V)")
-                        .clicked()
-                    {
-                        self.pick_and_locate_image(ctx);
-                    }
-                    let focus_btn =
-                        egui::Button::new("Tới vị trí").min_size(Vec2::new(half_w, 28.0));
-                    if ui.add_enabled(has_player, focus_btn).clicked() {
+        for action in actions {
+            match action {
+                SidebarAction::CollapseSidebar => {
+                    self.sidebar_open = false;
+                    self.save_current_settings(ctx);
+                }
+                SidebarAction::ToggleLive => {
+                    self.toggle_live_tracking(ctx);
+                }
+                SidebarAction::ToggleFollow => {
+                    self.follow_player = !self.follow_player;
+                    if self.follow_player {
                         self.focus_player();
                     }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let auto_btn = egui::Button::new("Tự ẩn bong bóng")
-                        .min_size(Vec2::new(half_w, 28.0))
-                        .fill(if self.auto_bubble_enabled {
-                            Color32::from_rgb(30, 58, 95)
-                        } else {
-                            Color32::from_rgb(28, 39, 51)
-                        });
-                    if ui
-                        .add(auto_btn)
-                        .on_hover_text("Tự động ẩn bản đồ thành bong bóng nổi khi bấm ra ngoài")
-                        .clicked()
-                    {
-                        self.auto_bubble_enabled = !self.auto_bubble_enabled;
-                        self.save_current_settings(ctx);
-                    }
-
-                    let bubble_btn =
-                        egui::Button::new("Bong bóng [B]").min_size(Vec2::new(half_w, 28.0));
-                    if ui.add(bubble_btn).clicked() {
-                        self.enter_bubble_mode(ctx);
-                    }
-                });
-
-                // --- Manual Scan Frequency Setting ---
-                ui.add_space(6.0);
-                let interval_ms = (1000.0 / self.scan_hz.max(0.1)).round() as i32;
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(21, 30, 41))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 53, 68)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Tần số quét: {:.1} Hz ({} ms)",
-                                    self.scan_hz, interval_ms
-                                ))
-                                .size(11.5)
-                                .strong()
-                                .color(Color32::from_rgb(185, 216, 232)),
-                            );
-                        });
-                        let mut hz_val = self.scan_hz;
-                        let slider_resp = ui.add(
-                            egui::Slider::new(&mut hz_val, MIN_SCAN_HZ..=MAX_SCAN_HZ)
-                                .step_by(0.5)
-                                .show_value(false),
-                        );
-                        if slider_resp.changed() {
-                            self.set_scan_hz(hz_val, ctx);
-                        }
-                        ui.horizontal(|ui| {
-                            for preset in [1.0f32, 2.0, 4.0, 8.0, 10.0] {
-                                let selected = (self.scan_hz - preset).abs() < 0.1;
-                                if ui
-                                    .selectable_label(selected, format!("{preset:.0}Hz"))
-                                    .clicked()
-                                {
-                                    self.set_scan_hz(preset, ctx);
-                                }
-                            }
-                        });
-                    });
-
-                if self.locator_state == LocatorState::Missing {
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new("Tạo index từ tile cache")
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
-                        )
-                        .clicked()
-                    {
-                        self.start_build_index(ctx.clone());
-                    }
+                    self.save_current_settings(ctx);
                 }
-
-                ui.add_space(4.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(21, 30, 41))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 53, 68)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(&self.locator_status_text)
-                                .size(11.0)
-                                .color(Color32::from_rgb(185, 216, 232)),
-                        );
-                    });
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- Filter section ---
-                ui.label(
-                    egui::RichText::new("Bộ lọc bản đồ")
-                        .size(16.0)
-                        .strong()
-                        .color(Color32::from_rgb(243, 246, 251)),
-                );
-                ui.label(
-                    egui::RichText::new("Chọn loại điểm muốn hiển thị")
-                        .size(10.5)
-                        .color(Color32::from_rgb(147, 162, 181)),
-                );
-
-                ui.add_space(4.0);
-                let visible_markers: usize = self
-                    .markers
-                    .iter()
-                    .filter(|m| {
-                        self.visible_label_ids.contains(&m.label_id)
-                            && self.visible_area_ids.contains(&m.area_id)
-                    })
-                    .count();
-                let selected_labels = self
-                    .filter_groups
-                    .iter()
-                    .flat_map(|(_, items)| items.iter())
-                    .filter(|it| self.visible_label_ids.contains(&it.label_id))
-                    .count();
-                let total_labels: usize = self.filter_groups.iter().map(|(_, items)| items.len()).sum();
-
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(27, 40, 53))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 64, 80)))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{selected_labels}/{total_labels} loại đang bật  ·  {visible_markers} điểm"
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(185, 216, 232)),
-                        );
-                    });
-
-                ui.add_space(6.0);
-                let selected_areas = self.visible_area_ids.len();
-                let total_areas = self.area_items.len();
-                let all_areas_selected = total_areas > 0 && selected_areas == total_areas;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Vùng hiển thị ({selected_areas}/{total_areas})"
-                        ))
-                        .size(11.5)
-                        .strong()
-                        .color(Color32::from_rgb(200, 218, 232)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .selectable_label(self.visible_area_ids.is_empty(), "Bỏ chọn")
-                            .clicked()
-                        {
-                            self.visible_area_ids.clear();
-                            self.sync_visible_areas(ctx);
-                        }
-                        if ui
-                            .selectable_label(all_areas_selected, "Tất cả")
-                            .clicked()
-                        {
-                            self.visible_area_ids = self.all_area_ids.clone();
-                            self.sync_visible_areas(ctx);
-                        }
-                    });
-                });
-                if !self.area_items.is_empty() {
-                    let mut area_action: Option<(i64, bool)> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for area in &self.area_items {
-                            let active = self.visible_area_ids.contains(&area.area_id);
-                            let resp = ui
-                                .selectable_label(active, &area.name)
-                                .on_hover_text(format!(
-                                    "{} ({} điểm)\nClick: bật/tắt · Chuột phải: chỉ hiện vùng này",
-                                    area.name, area.count
-                                ));
-                            if resp.clicked() {
-                                area_action = Some((area.area_id, false));
-                            } else if resp.secondary_clicked() {
-                                area_action = Some((area.area_id, true));
-                            }
-                        }
-                    });
-                    if let Some((aid, solo)) = area_action {
-                        if solo {
-                            self.visible_area_ids.clear();
-                            self.visible_area_ids.insert(aid);
-                        } else if !self.visible_area_ids.remove(&aid) {
-                            self.visible_area_ids.insert(aid);
-                        }
-                        self.sync_visible_areas(ctx);
-                    }
+                SidebarAction::PickImage => {
+                    self.pick_and_locate_image(ctx);
                 }
-
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    let show_all_btn = egui::Button::new("Hiện tất cả")
-                        .min_size(Vec2::new(half_w, 28.0))
-                        .fill(Color32::from_rgb(23, 75, 85));
-                    if ui.add(show_all_btn).clicked() {
-                        self.visible_label_ids = self.all_marker_label_ids.clone();
-                        if let Ok(mut st) = self.shared.lock() {
-                            st.visible_label_ids = self.visible_label_ids.clone();
-                        }
-                        self.save_current_settings(ctx);
-                    }
-                    let hide_all_btn =
-                        egui::Button::new("Ẩn tất cả").min_size(Vec2::new(half_w, 28.0));
-                    if ui.add(hide_all_btn).clicked() {
-                        self.visible_label_ids.clear();
-                        if let Ok(mut st) = self.shared.lock() {
-                            st.visible_label_ids.clear();
-                        }
-                        self.save_current_settings(ctx);
-                    }
-                });
-
-                ui.add_space(5.0);
-                let search_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter_search)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Tìm tên hoặc mã loại điểm..."),
-                );
-                if search_resp.changed() {
-                    self.settings.filter_search = self.filter_search.clone();
-                    save_user_settings(&self.settings);
+                SidebarAction::FocusPlayer => {
+                    self.focus_player();
                 }
-
-                ui.add_space(6.0);
-                let query = self.filter_search.trim().to_lowercase();
-                let mut toggled: Option<i64> = None;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (parent_name, items) in &self.filter_groups {
-                            let filtered: Vec<&FilterItem> = items
-                                .iter()
-                                .filter(|it| {
-                                    query.is_empty()
-                                        || it.search_name.contains(&query)
-                                        || it.label_id.to_string().contains(&query)
-                                })
-                                .collect();
-                            if filtered.is_empty() {
-                                continue;
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("NHÓM  {parent_name}"))
-                                    .size(10.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(158, 175, 193)),
-                            );
-                            for row_items in filtered.chunks(4) {
-                                ui.horizontal(|ui| {
-                                    for item in row_items {
-                                        let active = self.visible_label_ids.contains(&item.label_id);
-                                        let bg = if active {
-                                            Color32::from_rgb(32, 59, 71)
-                                        } else {
-                                            Color32::from_rgb(26, 35, 46)
-                                        };
-                                        let border = if active {
-                                            Color32::from_rgb(88, 189, 204)
-                                        } else {
-                                            Color32::from_rgb(44, 57, 71)
-                                        };
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(71.0, 80.0),
-                                            Sense::click(),
-                                        );
-                                        let p = ui.painter_at(rect);
-                                        p.rect(
-                                            rect,
-                                            CornerRadius::same(7),
-                                            bg,
-                                            Stroke::new(1.0, border),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        if let Some(tex) =
-                                            self.sidebar_icon_textures.get(&item.label_id)
-                                        {
-                                            let sz = tex.resolution_vec2();
-                                            let scale = (34.0 / sz.x).min(34.0 / sz.y).min(1.0);
-                                            let ds = sz * scale;
-                                            let icon_rect = Rect::from_center_size(
-                                                Pos2::new(rect.center().x, rect.top() + 22.0),
-                                                ds,
-                                            );
-                                            p.image(
-                                                tex.id(),
-                                                icon_rect,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
-                                        }
-                                        let short_name: String = if item.name.chars().count() <= 8 {
-                                            item.name.clone()
-                                        } else {
-                                            let s: String = item.name.chars().take(7).collect();
-                                            format!("{s}…")
-                                        };
-                                        p.text(
-                                            Pos2::new(rect.center().x, rect.top() + 50.0),
-                                            Align2::CENTER_CENTER,
-                                            &short_name,
-                                            FontId::proportional(11.0),
-                                            Color32::from_rgb(220, 229, 239),
-                                        );
-                                        p.text(
-                                            Pos2::new(rect.center().x, rect.top() + 66.0),
-                                            Align2::CENTER_CENTER,
-                                            format!("{}", item.count),
-                                            FontId::proportional(10.5),
-                                            Color32::from_rgb(147, 162, 181),
-                                        );
-                                        if resp
-                                            .on_hover_text(format!(
-                                                "{}\nĐiểm trên bản đồ: {}\nID: {}\nParent ID: {}",
-                                                item.name,
-                                                item.count,
-                                                item.label_id,
-                                                item.parent_key
-                                            ))
-                                            .clicked()
-                                        {
-                                            toggled = Some(item.label_id);
-                                        }
-                                    }
-                                });
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-                if let Some(lid) = toggled {
+                SidebarAction::ToggleAutoBubble => {
+                    self.auto_bubble_enabled = !self.auto_bubble_enabled;
+                    self.save_current_settings(ctx);
+                }
+                SidebarAction::EnterBubble => {
+                    self.enter_bubble_mode(ctx);
+                }
+                SidebarAction::SetScanHz(hz) => {
+                    self.set_scan_hz(hz, ctx);
+                }
+                SidebarAction::BuildIndex => {
+                    self.start_build_index(ctx.clone());
+                }
+                SidebarAction::SelectAllAreas => {
+                    self.visible_area_ids = self.all_area_ids.clone();
+                    self.sync_visible_areas(ctx);
+                }
+                SidebarAction::ClearAreas => {
+                    self.visible_area_ids.clear();
+                    self.sync_visible_areas(ctx);
+                }
+                SidebarAction::ToggleArea(aid) => {
+                    if !self.visible_area_ids.remove(&aid) {
+                        self.visible_area_ids.insert(aid);
+                    }
+                    self.sync_visible_areas(ctx);
+                }
+                SidebarAction::SoloArea(aid) => {
+                    self.visible_area_ids.clear();
+                    self.visible_area_ids.insert(aid);
+                    self.sync_visible_areas(ctx);
+                }
+                SidebarAction::ShowAllLabels => {
+                    self.visible_label_ids = self.all_marker_label_ids.clone();
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.visible_label_ids = self.visible_label_ids.clone();
+                    }
+                    self.save_current_settings(ctx);
+                }
+                SidebarAction::HideAllLabels => {
+                    self.visible_label_ids.clear();
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.visible_label_ids.clear();
+                    }
+                    self.save_current_settings(ctx);
+                }
+                SidebarAction::ToggleLabel(lid) => {
                     if !self.visible_label_ids.remove(&lid) {
                         self.visible_label_ids.insert(lid);
                     }
@@ -1735,16 +1383,51 @@ impl TeyvatMapApp {
                     }
                     self.save_current_settings(ctx);
                 }
-            });
+                SidebarAction::ToggleGroupLabels(gkey) => {
+                    if let Some(group) = self.filter_groups.iter().find(|g| g.group_key == gkey) {
+                        let all_on = group
+                            .items
+                            .iter()
+                            .all(|it| self.visible_label_ids.contains(&it.label_id));
+                        if all_on {
+                            for it in &group.items {
+                                self.visible_label_ids.remove(&it.label_id);
+                            }
+                        } else {
+                            for it in &group.items {
+                                self.visible_label_ids.insert(it.label_id);
+                            }
+                        }
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.visible_label_ids = self.visible_label_ids.clone();
+                        }
+                        self.save_current_settings(ctx);
+                    }
+                }
+                SidebarAction::SearchChanged => {
+                    self.settings.filter_search = self.filter_search.clone();
+                    save_user_settings(&self.settings);
+                }
+            }
+        }
     }
 
     fn draw_map_canvas(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(15, 18, 25)))
+            .frame(egui::Frame::NONE.fill(theme::BG_VOID))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+
+                let pointer_on_foreground = ctx.input(|i| {
+                    i.pointer
+                        .hover_pos()
+                        .or_else(|| i.pointer.interact_pos())
+                        .and_then(|pos| ctx.layer_id_at(pos))
+                        .is_some_and(|layer| layer.order != egui::Order::Background)
+                });
+                let block_canvas_pointer = self.overlay_pointer_hit || pointer_on_foreground;
 
                 // Update min_zoom_ui & initial fit_to_window
                 if rect.width() > 10.0 && rect.height() > 10.0 && self.meta.total_size[0] > 0.0 {
@@ -1767,8 +1450,8 @@ impl TeyvatMapApp {
                     }
                 }
 
-                // Drag pan
-                if resp.dragged_by(egui::PointerButton::Primary) {
+                // Drag pan (suppressed when pointer is over HUD overlays)
+                if !block_canvas_pointer && resp.dragged_by(egui::PointerButton::Primary) {
                     let delta = resp.drag_delta();
                     if delta != Vec2::ZERO {
                         if self.follow_player {
@@ -1783,8 +1466,8 @@ impl TeyvatMapApp {
                     }
                 }
 
-                // Wheel / pinch zoom anchored at cursor
-                if resp.hovered() {
+                // Wheel / pinch zoom anchored at cursor (suppressed over HUD overlays)
+                if !block_canvas_pointer && resp.hovered() {
                     let (scroll_y, zoom_delta, pointer_pos) = ctx.input(|i| {
                         (
                             i.smooth_scroll_delta.y,
@@ -1945,7 +1628,7 @@ impl TeyvatMapApp {
                                     painter.rect_filled(
                                         tile_rect,
                                         CornerRadius::ZERO,
-                                        Color32::from_rgb(25, 30, 40),
+                                        theme::BG_PANEL,
                                     );
                                     missing += 1;
                                 }
@@ -1958,17 +1641,21 @@ impl TeyvatMapApp {
                 // Render anchors
                 if self.show_anchors {
                     for a in &self.anchors_parent {
-                        Self::paint_anchor(&painter, rect, a, left, top, s, true);
+                        paint_genshin_anchor(&painter, rect, a, left, top, s, true);
                     }
                     for a in &self.anchors_child {
-                        Self::paint_anchor(&painter, rect, a, left, top, s, false);
+                        paint_genshin_anchor(&painter, rect, a, left, top, s, false);
                     }
                 }
 
                 // Render markers
                 let mut hover_idx: Option<usize> = None;
                 let mut hover_geometry: Option<(Pos2, f32)> = None;
-                let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+                let hover_pos = if block_canvas_pointer {
+                    None
+                } else {
+                    ctx.input(|i| i.pointer.hover_pos())
+                };
                 if self.show_markers {
                     let mut indices = Vec::new();
                     if let Some(index) = &self.marker_index {
@@ -2072,57 +1759,19 @@ impl TeyvatMapApp {
                 }
                 self.hovered_marker_idx = hover_idx;
 
-                if let Some(idx) = self.hovered_marker_idx {
-                    let m = &self.markers[idx];
-                    let sx = rect.left() + ((m.x - left) * s) as f32;
-                    let sy = rect.top() + ((m.y - top) * s) as f32;
-                    if let Some((center, radius)) = hover_geometry {
-                        painter.circle_stroke(
-                            center,
-                            radius,
-                            Stroke::new(2.0, Color32::WHITE),
-                        );
-                    }
-                    let name = self
-                        .label_map
-                        .get(&m.label_id)
-                        .map(|i| i.name.as_str())
-                        .unwrap_or("Không rõ");
-                    let mut tip = format!(
-                        "Tên: {name}\nID: {}  ·  Label: {}\nPos: ({:.0}, {:.0})",
-                        m.id, m.label_id, m.x, m.y
-                    );
-                    if m.underground {
-                        tip.push_str("\nUnderground: True");
-                    }
-                    if let Some(fl) = &m.floor_id {
-                        tip.push_str(&format!("\nFloor: {fl}"));
-                    }
-                    let tip_pos = Pos2::new(
-                        (sx + 18.0).min(rect.right() - 210.0),
-                        (sy - 30.0).max(rect.top() + 8.0),
-                    );
-                    let galley = painter.layout_no_wrap(
-                        tip,
-                        FontId::proportional(11.5),
-                        Color32::WHITE,
-                    );
-                    let box_rect = Rect::from_min_size(tip_pos, galley.size() + Vec2::new(14.0, 10.0));
-                    painter.rect(
-                        box_rect,
-                        CornerRadius::same(4),
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 225),
-                        Stroke::new(1.0, Color32::from_rgb(120, 160, 220)),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.galley(tip_pos + Vec2::new(7.0, 5.0), galley, Color32::WHITE);
-                }
-
                 // Render camera FOV cone + player beacon + yellow footprint ring
-                let player_draw = self.shared.lock().ok().and_then(|st| {
-                    st.player_pos
-                        .map(|p| (p, st.player_footprint_r, st.camera_heading_rad))
-                });
+                let (player_draw, cached_tiles) = self
+                    .shared
+                    .lock()
+                    .map(|st| {
+                        (
+                            st.player_pos
+                                .map(|p| (p, st.player_footprint_r, st.camera_heading_rad)),
+                            st.tile_textures.len(),
+                        )
+                    })
+                    .unwrap_or((None, 0));
+                let player_pos = player_draw.map(|(p, _, _)| p);
                 if let Some(([px, py], footprint_r, target_cam_heading)) = player_draw {
                     let sx = rect.left() + ((px - left) * s) as f32;
                     let sy = rect.top() + ((py - top) * s) as f32;
@@ -2189,55 +1838,141 @@ impl TeyvatMapApp {
                     }
                 }
 
-                // Bottom info bar
-                let bar_rect = Rect::from_min_max(
-                    Pos2::new(rect.left(), rect.bottom() - 44.0),
-                    rect.max,
-                );
-                painter.rect_filled(
-                    bar_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 190),
-                );
-                let mut l1 = format!(
-                    "zoom {:.2} | tile_z {} [{}..{}] | drawn {} | missing {} | cache {} | pending {} | scan {:.1} Hz",
-                    self.zoom,
-                    tz,
-                    self.meta.min_zoom,
-                    self.meta.max_zoom,
-                    drawn,
-                    missing,
-                    self.shared.lock().map(|g| g.tile_textures.len()).unwrap_or(0),
-                    self.assets.pending_tiles.len(),
-                    self.scan_hz,
-                );
-                if let Ok(st) = self.shared.lock() {
-                    if let Some([px, py]) = st.player_pos {
-                        l1.push_str(&format!(" | player ({px:.0}, {py:.0})"));
+                // Floating Genshin HUD overlays
+                let overlay_out = {
+                    let is_live = self.live_tracker.is_some();
+                    let locator_ready =
+                        self.locator.is_some() && self.locator_state == LocatorState::Ready;
+                    let mut overlay_state = MapOverlayState {
+                        canvas_rect: rect,
+                        sidebar_open: self.sidebar_open,
+                        zoom: self.zoom,
+                        min_zoom: self.min_zoom_ui,
+                        max_zoom: self.max_zoom_ui,
+                        tile_z: tz,
+                        tile_min_z: self.meta.min_zoom,
+                        tile_max_z: self.meta.max_zoom,
+                        drawn_tiles: drawn,
+                        missing_tiles: missing,
+                        cached_tiles,
+                        pending_tiles: self.assets.pending_tiles.len(),
+                        scan_hz: self.scan_hz,
+                        visible_markers: self.visible_marker_count,
+                        total_markers: self.markers.len(),
+                        show_markers: self.show_markers,
+                        show_underground: self.show_underground,
+                        show_anchors: self.show_anchors,
+                        is_live,
+                        locator_ready,
+                        player_pos,
+                        center: self.center,
+                        show_debug_hud: &mut self.show_debug_hud,
+                    };
+                    draw_map_overlays(ui, &mut overlay_state)
+                };
+                self.overlay_pointer_hit = overlay_out.pointer_over_overlay;
+
+                if overlay_out.pointer_over_overlay || block_canvas_pointer {
+                    self.hovered_marker_idx = None;
+                } else if let Some(idx) = self.hovered_marker_idx {
+                    let m = &self.markers[idx];
+                    let sx = rect.left() + ((m.x - left) * s) as f32;
+                    let sy = rect.top() + ((m.y - top) * s) as f32;
+                    if let Some((center, radius)) = hover_geometry {
+                        painter.circle_stroke(
+                            center,
+                            radius,
+                            Stroke::new(3.6, Color32::from_rgba_unmultiplied(16, 18, 26, 220)),
+                        );
+                        painter.circle_stroke(center, radius, Stroke::new(2.2, theme::GOLD_BRIGHT));
+                    }
+                    let name = self
+                        .label_map
+                        .get(&m.label_id)
+                        .map(|i| i.name.as_str())
+                        .unwrap_or("Không rõ");
+                    let region_name = area_name(m.area_id);
+                    draw_genshin_tooltip(
+                        &painter,
+                        rect,
+                        Pos2::new(sx, sy),
+                        &MarkerTooltipInfo {
+                            name,
+                            region_name: &region_name,
+                            marker_id: m.id,
+                            label_id: m.label_id,
+                            x: m.x,
+                            y: m.y,
+                            underground: m.underground,
+                            floor_id: m.floor_id.as_deref(),
+                            icon: self.sidebar_icon_textures.get(&m.label_id),
+                        },
+                    );
+                }
+
+                let has_overlay_actions = !overlay_out.actions.is_empty();
+                for action in overlay_out.actions {
+                    match action {
+                        OverlayAction::OpenSidebar => {
+                            self.sidebar_open = true;
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ZoomIn => {
+                            self.zoom_at(rect, rect.center(), 0.5);
+                        }
+                        OverlayAction::ZoomOut => {
+                            self.zoom_at(rect, rect.center(), -0.5);
+                        }
+                        OverlayAction::SetZoom(z) => {
+                            let step = z - self.zoom;
+                            self.zoom_at(rect, rect.center(), step);
+                        }
+                        OverlayAction::FitMap => {
+                            self.zoom = self.min_zoom_ui;
+                            self.center = [
+                                self.meta.total_size[0] * 0.5 - self.meta.origin[0],
+                                self.meta.total_size[1] * 0.5 - self.meta.origin[1],
+                            ];
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.center = self.center;
+                            }
+                        }
+                        OverlayAction::ToggleMarkers => {
+                            self.show_markers = !self.show_markers;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.show_markers = self.show_markers;
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ToggleUnderground => {
+                            self.show_underground = !self.show_underground;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.show_underground = self.show_underground;
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ToggleAnchors => {
+                            self.show_anchors = !self.show_anchors;
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::FocusPlayer => {
+                            self.focus_player();
+                        }
+                        OverlayAction::ToggleLive => {
+                            self.toggle_live_tracking(ctx);
+                        }
+                        OverlayAction::EnterBubble => {
+                            self.enter_bubble_mode(ctx);
+                        }
+                        OverlayAction::ToggleDebugHud => {
+                            self.show_debug_hud = !self.show_debug_hud;
+                            self.save_current_settings(ctx);
+                        }
                     }
                 }
-                let l2 = format!(
-                    "markers: {}/{} [H:{}]  anchors [K:{}]  [U:{}]  | R:refresh  Home:fit  L:live  F:follow  B:bong bóng  Ctrl+V:ảnh",
-                    self.visible_marker_count,
-                    self.markers.len(),
-                    if self.show_markers { "ON" } else { "OFF" },
-                    if self.show_anchors { "ON" } else { "OFF" },
-                    if self.show_underground { "under" } else { "surface" },
-                );
-                painter.text(
-                    Pos2::new(bar_rect.left() + 8.0, bar_rect.top() + 12.0),
-                    Align2::LEFT_CENTER,
-                    l1,
-                    FontId::proportional(11.0),
-                    Color32::WHITE,
-                );
-                painter.text(
-                    Pos2::new(bar_rect.left() + 8.0, bar_rect.top() + 30.0),
-                    Align2::LEFT_CENTER,
-                    l2,
-                    FontId::proportional(11.0),
-                    Color32::from_rgb(160, 200, 255),
-                );
+                if has_overlay_actions {
+                    ctx.request_repaint();
+                }
             });
     }
 
@@ -2262,56 +1997,6 @@ impl TeyvatMapApp {
         if let Ok(mut st) = self.shared.lock() {
             st.center = self.center;
         }
-    }
-
-    fn paint_anchor(
-        painter: &egui::Painter,
-        rect: Rect,
-        a: &Anchor,
-        left: f64,
-        top: f64,
-        s: f64,
-        is_parent: bool,
-    ) {
-        let sx1 = rect.left() + ((a.l_x - left) * s) as f32;
-        let sy1 = rect.top() + ((a.l_y - top) * s) as f32;
-        let sx2 = rect.left() + ((a.r_x - left) * s) as f32;
-        let sy2 = rect.top() + ((a.r_y - top) * s) as f32;
-        if sx2 < rect.left() || sy2 < rect.top() || sx1 > rect.right() || sy1 > rect.bottom() {
-            return;
-        }
-        let w_px = (sx2 - sx1).abs();
-        let h_px = (sy2 - sy1).abs();
-        let (size, color) = if is_parent {
-            if w_px < 50.0 || h_px < 25.0 {
-                return;
-            }
-            (
-                (w_px.min(h_px) * 0.12).clamp(11.0, 28.0),
-                Color32::from_rgba_unmultiplied(255, 235, 180, 245),
-            )
-        } else {
-            if w_px < 70.0 || h_px < 30.0 {
-                return;
-            }
-            (
-                (w_px.min(h_px) * 0.18).clamp(9.0, 18.0),
-                Color32::from_rgba_unmultiplied(215, 225, 250, 235),
-            )
-        };
-        let center = Pos2::new((sx1 + sx2) * 0.5, (sy1 + sy2) * 0.5);
-        let font = FontId::proportional(size);
-        let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 220);
-        for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
-            painter.text(
-                center + Vec2::new(dx, dy),
-                Align2::CENTER_CENTER,
-                &a.name,
-                font.clone(),
-                shadow,
-            );
-        }
-        painter.text(center, Align2::CENTER_CENTER, &a.name, font, color);
     }
 }
 

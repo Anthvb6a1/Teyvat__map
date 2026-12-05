@@ -22,9 +22,9 @@
   - `src/capture.rs` — Chụp màn hình & `LiveTracker`.
   - `src/bubble.rs` — Chế độ bong bóng nổi (`SharedMapView`, `render_bubble_viewport`).
   - `src/theme.rs` — Design tokens Genshin Impact / HoYoLAB (`BG_VOID`, `BG_PANEL`, `BG_PANEL_HUD`, `BG_SURFACE`, `PARCHMENT_BG`, `PARCHMENT_TEXT`, `GOLD_PRIMARY`, `GOLD_BRIGHT`, `TEXT_PRIMARY`, `TEXT_SECONDARY`, `ANEMO_ACCENT`), font (`setup_genshin_fonts`, `serif_font`), theme `egui` (`apply_genshin_theme`), vector icons (`VectorIcon`, `draw_vector_icon`), và helper kiểm tra tương phản WCAG (`contrast_ratio`).
-  - `src/ui_sidebar.rs` — Khung hợp đồng & UI thanh bên trái Genshin (`SidebarState`, `SidebarAction`, `draw_genshin_sidebar`).
-  - `src/ui_overlay.rs` — Khung hợp đồng & UI lớp phủ bản đồ (`MapOverlayState`, `OverlayAction`, `draw_map_overlays`, `draw_genshin_tooltip`, `paint_genshin_anchor`).
-  - `src/app.rs` — UI bản đồ chính (`TeyvatMapApp`), bộ lọc vùng/loại điểm, render & tương tác hover/tooltip marker.
+  - `src/ui_sidebar.rs` — UI thanh bên trái Genshin đóng/mở được (`SidebarState`, `SidebarAction`, `draw_genshin_sidebar`).
+  - `src/ui_overlay.rs` — UI lớp phủ bản đồ nổi (`MapOverlayState`, `OverlayAction`, `draw_map_overlays`, `draw_genshin_tooltip`, `paint_genshin_anchor`).
+  - `src/app.rs` — UI bản đồ chính (`TeyvatMapApp`), tích hợp `theme`/`ui_sidebar`/`ui_overlay`, bộ lọc vùng/nhóm danh mục Việt hóa, chặn kéo/hover khi con trỏ nằm trên HUD nổi, render & tương tác hover/tooltip marker.
 
 ## 4. Quy ước & Quyết định thiết kế
 - Chỉ thao tác Git ở local (`git status`, `git diff`, `git add`, `git commit`); **tuyệt đối không chạy `git push`**.

@@ -13,8 +13,11 @@
 | Dữ liệu bản đồ & Tiles | `src/data.rs`, `spot_kinds.json` | - | 90,298 markers / 719 loại điểm, 65 parent anchors, `MarkerIndex`, `AssetWorkerPool` tải/giải mã `.webp` |
 | Định vị minimap Hybrid 3 tầng | `src/locator.rs` | `.ai/modules/locator.md` | Visual Odometry → Local Multi-Scale Template/SIFT → Global SIFT+FLANN (`locator_index/`) |
 | Chụp màn hình & Live Tracker | `src/capture.rs` | `.ai/modules/locator.md` | 3 tầng DXGI → `PrintWindow` → `BitBlt`, tự nhận tiến trình `genshinimpact.exe`/`yuanshen.exe`, `LiveTracker` |
-| Chế độ bong bóng nổi (Chat-head) | `src/bubble.rs` | - | `SharedMapView`, `render_bubble_viewport`, Win32 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` + `CreateEllipticRgn` |
-| UI bản đồ chính & Kiểm thử tích hợp | `src/app.rs` | - | `TeyvatMapApp` (`eframe 0.38` tách `logic`/`ui`), bộ lọc marker, font tiếng Việt, `run_self_check`, `run_capture_test` |
+| Chế độ bong bóng nổi (Chat-head) | `src/bubble.rs` | - | `SharedMapView`, `render_bubble_viewport`, viền vàng kép kiểu la bàn minimap + tick hướng Bắc, Win32 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` + `CreateEllipticRgn` |
+| Hệ thống theme & icon vector | `src/theme.rs` | - | Bảng màu Genshin (`BG_VOID`, `GOLD_PRIMARY`, `PARCHMENT_BG`), `setup_genshin_fonts`, `apply_genshin_theme`, `VectorIcon` (không emoji), WCAG >= 4.5:1 |
+| Thanh bên trái Genshin | `src/ui_sidebar.rs` | - | Thanh bên 344px đóng/mở được: tab `Điểm Đánh Dấu` (chip khu vực, lưới thẻ 2 cột) & `La Bàn Định Vị`, `SidebarAction` |
+| Lớp phủ HUD & tooltip bản đồ | `src/ui_overlay.rs` | - | Nút mở sidebar, thanh điều khiển phải + trượt zoom dọc, pill thông tin/debug dưới trái, `draw_genshin_tooltip`, `paint_genshin_anchor` |
+| UI bản đồ chính & Kiểm thử tích hợp | `src/app.rs` | - | `TeyvatMapApp` (`eframe 0.38` tách `logic`/`ui`), tích hợp `theme`/`ui_sidebar`/`ui_overlay`, chặn thao tác nền khi hover HUD nổi, `run_self_check`, `run_capture_test` |
 | Bản backup Python & tiện ích tile | `test.py`, `minimap_locator.py`, `prefetch_tiles.py` | - | Bản PySide6 cũ để đối chiếu, không dùng trong binary Rust |
 
 ## Cấu trúc thư mục chính

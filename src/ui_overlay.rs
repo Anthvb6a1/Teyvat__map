@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::data::Anchor;
 use crate::theme::{
     self, VectorIcon, ANEMO_ACCENT, BG_PANEL_HUD, BG_SURFACE, BG_SURFACE_ACTIVE, BG_SURFACE_HOVER,
@@ -164,7 +162,7 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
     let canvas = state.canvas_rect;
 
     if !state.sidebar_open {
-        let tab = egui::Area::new(egui::Id::new("overlay_sidebar_expand"))
+        let tab = egui::Area::new(egui::Id::unique("overlay_sidebar_expand"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(canvas.left() + 10.0, canvas.top() + 20.0))
             .constrain_to(canvas)
@@ -209,13 +207,13 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
     let zoom_height = 268.0;
     let layer_height = 240.0;
     let dock_height = zoom_height + layer_height + 8.0;
-    let dock_x = (canvas.right() - 56.0).max(canvas.left() + 4.0);
+    let dock_x = (canvas.right() - 64.0).max(canvas.left() + 4.0);
     let dock_y = (canvas.center().y - dock_height * 0.5).clamp(
         canvas.top() + 6.0,
         (canvas.bottom() - dock_height - 6.0).max(canvas.top() + 6.0),
     );
 
-    let dock = egui::Area::new(egui::Id::new("genshin_map_control_dock"))
+    let dock = egui::Area::new(egui::Id::unique("genshin_map_control_dock"))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::new(dock_x, dock_y))
         .constrain_to(canvas)
@@ -351,11 +349,20 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
         });
     track_response(&dock.response, pointer, &mut pointer_over_overlay);
 
-    let info_y = if *state.show_debug_hud { 132.0 } else { 52.0 };
-    let info = egui::Area::new(egui::Id::new("genshin_map_info_hud"))
+    let info_id = egui::Id::unique("genshin_map_info_hud");
+    let prev_debug = ctx.data_mut(|d| {
+        let prev = d.get_temp::<bool>(info_id.with("prev_debug"));
+        d.insert_temp(info_id.with("prev_debug"), *state.show_debug_hud);
+        prev
+    });
+    let debug_toggled = prev_debug.is_some_and(|prev| prev != *state.show_debug_hud);
+
+    let info = egui::Area::new(info_id)
         .order(egui::Order::Foreground)
-        .fixed_pos(Pos2::new(canvas.left() + 12.0, canvas.bottom() - info_y))
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(Pos2::new(canvas.left() + 12.0, canvas.bottom() - 12.0))
         .constrain_to(canvas)
+        .sizing_pass(debug_toggled)
         .show(&ctx, |ui| {
             ui.set_max_width((canvas.width() - 92.0).max(240.0));
             theme::genshin_hud_frame().show(ui, |ui| {

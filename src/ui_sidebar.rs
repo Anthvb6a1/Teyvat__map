@@ -399,7 +399,7 @@ fn draw_search_bar(
                     egui::TextEdit::singleline(state.filter_search)
                         .frame(egui::Frame::NONE)
                         .hint_text("Tìm tên hoặc mã loại điểm...")
-                        .desired_width(ui.available_width() - 30.0)
+                        .desired_width((ui.available_width() - 36.0).max(40.0))
                         .text_color(TEXT_PRIMARY),
                 );
                 if edit.changed() {
@@ -775,7 +775,7 @@ fn draw_locator_tab(ui: &mut egui::Ui, state: &SidebarState<'_>, actions: &mut V
     }
     ui.add_space(8.0);
 
-    let action_width = (ui.available_width() - 6.0) * 0.5;
+    let action_width = ((ui.available_width() - 8.0) * 0.5).max(0.0);
     for (left, right) in [
         ("Bám Camera [F]", "Định vị ảnh..."),
         ("Tới vị trí", "Tự ẩn bong bóng"),

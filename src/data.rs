@@ -81,6 +81,49 @@ pub fn area_sort_key(area_id: i64) -> (u8, i64) {
     }
 }
 
+/// Maps `spot_kinds.json` label `parent_id` values to Vietnamese category group titles.
+#[allow(dead_code)]
+pub fn parent_category_name(parent_id: Option<i64>) -> &'static str {
+    match parent_id {
+        Some(1) => "Điểm Dịch Chuyển & Bí Cảnh",
+        Some(4) => "Thần Đồng & Thu Thập",
+        Some(13) => "Rương Báu",
+        Some(186) => "Giải Đố & Khám Phá",
+        Some(10) => "Đặc Sản Địa Phương",
+        Some(11) => "Khoáng Sản",
+        Some(60) => "Nguyên Liệu & Thực Phẩm",
+        Some(173) => "Gỗ",
+        Some(50) => "Quái Vật & Thủ Lĩnh",
+        Some(51) => "Nhiệm Vụ & Tương Tác",
+        Some(232) => "Điểm Câu Cá",
+        Some(273) => "Sinh Vật Hoang Dã",
+        Some(426) => "Lối Vào & Địa Hình",
+        None | Some(_) => "Điểm Khác",
+    }
+}
+
+/// Sort key placing known parent categories in canonical UI order, unknown `Some(id)` next, and `None` last.
+#[allow(dead_code)]
+pub fn parent_category_sort_key(parent_id: Option<i64>) -> (u8, i64) {
+    match parent_id {
+        Some(1) => (0, 0),
+        Some(4) => (0, 1),
+        Some(13) => (0, 2),
+        Some(186) => (0, 3),
+        Some(10) => (0, 4),
+        Some(11) => (0, 5),
+        Some(60) => (0, 6),
+        Some(173) => (0, 7),
+        Some(50) => (0, 8),
+        Some(51) => (0, 9),
+        Some(232) => (0, 10),
+        Some(273) => (0, 11),
+        Some(426) => (0, 12),
+        Some(id) => (1, id),
+        None => (2, 0),
+    }
+}
+
 pub struct MarkerIndex {
     cell: f64,
     grid: HashMap<(i32, i32), Vec<usize>>,
@@ -633,5 +676,73 @@ impl AssetWorkerPool {
             url,
             save_path,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_category_names_match_spec() {
+        assert_eq!(parent_category_name(Some(1)), "Điểm Dịch Chuyển & Bí Cảnh");
+        assert_eq!(parent_category_name(Some(4)), "Thần Đồng & Thu Thập");
+        assert_eq!(parent_category_name(Some(13)), "Rương Báu");
+        assert_eq!(parent_category_name(Some(186)), "Giải Đố & Khám Phá");
+        assert_eq!(parent_category_name(Some(10)), "Đặc Sản Địa Phương");
+        assert_eq!(parent_category_name(Some(11)), "Khoáng Sản");
+        assert_eq!(parent_category_name(Some(60)), "Nguyên Liệu & Thực Phẩm");
+        assert_eq!(parent_category_name(Some(173)), "Gỗ");
+        assert_eq!(parent_category_name(Some(50)), "Quái Vật & Thủ Lĩnh");
+        assert_eq!(parent_category_name(Some(51)), "Nhiệm Vụ & Tương Tác");
+        assert_eq!(parent_category_name(Some(232)), "Điểm Câu Cá");
+        assert_eq!(parent_category_name(Some(273)), "Sinh Vật Hoang Dã");
+        assert_eq!(parent_category_name(Some(426)), "Lối Vào & Địa Hình");
+        assert_eq!(parent_category_name(Some(9999)), "Điểm Khác");
+        assert_eq!(parent_category_name(None), "Điểm Khác");
+    }
+
+    #[test]
+    fn parent_category_sort_key_orders_known_then_unknown_then_none() {
+        let mut keys = vec![
+            None,
+            Some(999),
+            Some(426),
+            Some(1),
+            Some(50),
+            Some(10),
+            Some(4),
+            Some(186),
+            Some(13),
+            Some(11),
+            Some(60),
+            Some(173),
+            Some(51),
+            Some(232),
+            Some(273),
+            Some(500),
+        ];
+        keys.sort_by_key(|id| parent_category_sort_key(*id));
+        assert_eq!(
+            keys,
+            vec![
+                Some(1),
+                Some(4),
+                Some(13),
+                Some(186),
+                Some(10),
+                Some(11),
+                Some(60),
+                Some(173),
+                Some(50),
+                Some(51),
+                Some(232),
+                Some(273),
+                Some(426),
+                Some(500),
+                Some(999),
+                None,
+            ]
+        );
     }
 }

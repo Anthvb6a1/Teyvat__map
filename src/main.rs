@@ -6,6 +6,9 @@ mod capture;
 mod config;
 mod data;
 mod locator;
+mod theme;
+mod ui_overlay;
+mod ui_sidebar;
 
 use app::{run_capture_test, run_self_check, TeyvatMapApp};
 use config::load_user_settings;

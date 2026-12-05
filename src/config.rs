@@ -77,6 +77,10 @@ pub struct UserSettings {
     pub visible_area_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub filter_search: String,
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    #[serde(default)]
+    pub show_debug_hud: bool,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -98,6 +102,8 @@ impl Default for UserSettings {
             visible_label_ids: None,
             visible_area_ids: None,
             filter_search: String::new(),
+            sidebar_open: true,
+            show_debug_hud: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -258,5 +264,13 @@ mod tests {
         assert!((s.clone().normalized().scan_hz - MAX_SCAN_HZ).abs() < 1e-4);
         s.scan_hz = 0.01;
         assert!((s.normalized().scan_hz - MIN_SCAN_HZ).abs() < 1e-4);
+    }
+
+    #[test]
+    fn old_json_defaults_sidebar_open_and_debug_hud() {
+        let legacy_json = r#"{"show_markers": true, "scan_hz": 4.0}"#;
+        let parsed: UserSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.sidebar_open);
+        assert!(!parsed.show_debug_hud);
     }
 }

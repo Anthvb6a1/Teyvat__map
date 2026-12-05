@@ -1,6 +1,13 @@
-#![allow(dead_code)] // Contract skeleton for T-003.
-
-use eframe::egui::{self, TextureHandle};
+use crate::config::{MAX_SCAN_HZ, MIN_SCAN_HZ};
+use crate::theme::{
+    self, VectorIcon, ANEMO_ACCENT, BG_PANEL, BG_SURFACE, BG_SURFACE_ACTIVE, BG_SURFACE_HOVER,
+    BG_VOID, BORDER_SUBTLE, GOLD_BRIGHT, GOLD_MUTED, GOLD_PRIMARY, STATUS_ERR_BG, STATUS_ERR_FG,
+    STATUS_INFO_BG, STATUS_INFO_FG, STATUS_LIVE_BG, STATUS_LIVE_FG, STATUS_WARN_BG, STATUS_WARN_FG,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use eframe::egui::{
+    self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,9 +95,987 @@ pub enum SidebarAction {
     SearchChanged,
 }
 
-pub fn draw_genshin_sidebar(
-    _ui: &mut egui::Ui,
-    _state: &mut SidebarState<'_>,
-) -> Vec<SidebarAction> {
-    Vec::new()
+pub fn draw_genshin_sidebar(ui: &mut egui::Ui, state: &mut SidebarState<'_>) -> Vec<SidebarAction> {
+    let mut actions = Vec::new();
+    let panel = egui::Panel::left("genshin_sidebar")
+        .exact_size(344.0)
+        .resizable(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(BG_PANEL)
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
+        .show(ui, |ui| {
+            ui.set_min_width(320.0);
+            ui.set_max_width(320.0);
+
+            draw_header(ui, state, &mut actions);
+            theme::draw_ornate_divider(ui);
+            draw_tabs(ui, state, &mut actions);
+
+            if *state.active_tab == SidebarTab::Markers && state.is_live {
+                draw_live_strip(ui, state, &mut actions);
+            }
+
+            match *state.active_tab {
+                SidebarTab::Markers => draw_markers_tab(ui, state, &mut actions),
+                SidebarTab::Locator => draw_locator_tab(ui, state, &mut actions),
+            }
+        });
+
+    let rect = panel.response.rect;
+    ui.painter().line_segment(
+        [rect.right_top(), rect.right_bottom()],
+        Stroke::new(1.0, BORDER_SUBTLE),
+    );
+    actions
+}
+
+fn draw_header(ui: &mut egui::Ui, state: &SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
+    ui.horizontal(|ui| {
+        let (medallion, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+        ui.painter()
+            .circle_filled(medallion.center(), 14.0, BG_VOID);
+        ui.painter()
+            .circle_stroke(medallion.center(), 13.5, Stroke::new(1.0, GOLD_MUTED));
+        theme::draw_vector_icon(
+            ui.painter(),
+            medallion.center(),
+            19.0,
+            VectorIcon::Compass,
+            GOLD_BRIGHT,
+        );
+        ui.label(
+            egui::RichText::new("Bản Đồ Teyvat")
+                .font(theme::serif_font(17.5))
+                .color(GOLD_PRIMARY),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let collapse = icon_button(ui, VectorIcon::ChevronLeft, "Thu gọn thanh bên");
+            if collapse.clicked() {
+                actions.push(SidebarAction::CollapseSidebar);
+            }
+            draw_status_badge(ui, state.badge_state);
+        });
+    });
+}
+
+fn draw_status_badge(ui: &mut egui::Ui, status: LocatorBadgeState) {
+    let (label, fill, foreground) = match status {
+        LocatorBadgeState::Live => ("LIVE", STATUS_LIVE_BG, STATUS_LIVE_FG),
+        LocatorBadgeState::Ready => ("SẴN SÀNG", STATUS_INFO_BG, STATUS_INFO_FG),
+        LocatorBadgeState::Building => ("ĐANG TẠO", STATUS_WARN_BG, STATUS_WARN_FG),
+        LocatorBadgeState::Missing => ("THIẾU INDEX", STATUS_WARN_BG, STATUS_WARN_FG),
+        LocatorBadgeState::Error => ("LỖI", STATUS_ERR_BG, STATUS_ERR_FG),
+        LocatorBadgeState::Loading => ("ĐANG NẠP", STATUS_INFO_BG, STATUS_INFO_FG),
+    };
+    let text = egui::RichText::new(label)
+        .size(10.0)
+        .strong()
+        .color(foreground);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0, foreground.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.label(text);
+        });
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_SM),
+        if hovered {
+            BG_SURFACE_HOVER
+        } else {
+            BG_SURFACE
+        },
+        Stroke::new(1.0, if hovered { GOLD_PRIMARY } else { BORDER_SUBTLE }),
+        StrokeKind::Inside,
+    );
+    theme::draw_vector_icon(
+        ui.painter(),
+        rect.center(),
+        theme::ICON_SM,
+        icon,
+        if hovered { GOLD_BRIGHT } else { TEXT_SECONDARY },
+    );
+    response.on_hover_text(tooltip)
+}
+
+fn draw_tabs(ui: &mut egui::Ui, state: &mut SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+        draw_tab_button(
+            ui,
+            width,
+            SidebarTab::Markers,
+            *state.active_tab == SidebarTab::Markers,
+            VectorIcon::Pin,
+            "Điểm Đánh Dấu",
+            state.active_tab,
+        );
+        draw_tab_button(
+            ui,
+            width,
+            SidebarTab::Locator,
+            *state.active_tab == SidebarTab::Locator,
+            VectorIcon::Compass,
+            "La Bàn Định Vị",
+            state.active_tab,
+        );
+    });
+    if *state.active_tab != SidebarTab::Markers {
+        actions.retain(|action| !matches!(action, SidebarAction::SearchChanged));
+    }
+}
+
+fn draw_tab_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    tab: SidebarTab,
+    active: bool,
+    icon: VectorIcon,
+    label: &str,
+    active_tab: &mut SidebarTab,
+) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_SM),
+        if active {
+            BG_SURFACE_ACTIVE
+        } else if hovered {
+            BG_SURFACE_HOVER
+        } else {
+            BG_SURFACE
+        },
+        Stroke::new(1.0, if active { GOLD_PRIMARY } else { BORDER_SUBTLE }),
+        StrokeKind::Inside,
+    );
+    let color = if active { GOLD_BRIGHT } else { TEXT_SECONDARY };
+    let icon_pos = Pos2::new(rect.left() + 17.0, rect.center().y);
+    theme::draw_vector_icon(ui.painter(), icon_pos, theme::ICON_SM, icon, color);
+    ui.painter().text(
+        Pos2::new(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        color,
+    );
+    if active {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 8.0, rect.bottom() - 2.0),
+                Vec2::new(rect.width() - 16.0, 2.0),
+            ),
+            CornerRadius::ZERO,
+            GOLD_PRIMARY,
+        );
+    }
+    if response.clicked() {
+        *active_tab = tab;
+    }
+}
+
+fn draw_live_strip(ui: &mut egui::Ui, state: &SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
+    egui::Frame::NONE
+        .fill(STATUS_LIVE_BG)
+        .stroke(Stroke::new(1.0, STATUS_LIVE_FG))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.0, STATUS_LIVE_FG);
+                ui.label(
+                    egui::RichText::new(format!("LIVE · {:.1} Hz", state.scan_hz))
+                        .size(11.0)
+                        .strong()
+                        .color(STATUS_LIVE_FG),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(
+                        ui,
+                        "Tới vị trí",
+                        false,
+                        false,
+                        Vec2::new(82.0, 24.0),
+                        state.has_player,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::FocusPlayer);
+                    }
+                    if action_button(ui, "Dừng", false, false, Vec2::new(48.0, 24.0), true)
+                        .clicked()
+                    {
+                        actions.push(SidebarAction::ToggleLive);
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+}
+
+fn draw_markers_tab(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    draw_search_bar(ui, state, actions);
+    ui.add_space(6.0);
+
+    egui::Frame::NONE
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(egui::Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}/{} loại đang bật  ·  {} điểm",
+                    state.selected_labels_count,
+                    state.total_labels_count,
+                    state.visible_markers_count
+                ))
+                .size(12.0)
+                .color(GOLD_PRIMARY),
+            );
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                if action_button(ui, "Hiện tất cả", false, true, Vec2::new(width, 28.0), true)
+                    .clicked()
+                {
+                    actions.push(SidebarAction::ShowAllLabels);
+                }
+                if action_button(ui, "Ẩn tất cả", false, false, Vec2::new(width, 28.0), true)
+                    .clicked()
+                {
+                    actions.push(SidebarAction::HideAllLabels);
+                }
+            });
+        });
+
+    draw_regions(ui, state, actions);
+    ui.add_space(4.0);
+    draw_category_grid(ui, state, actions);
+}
+
+fn draw_search_bar(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let output = egui::Frame::NONE
+        .fill(BG_VOID)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .inner_margin(egui::Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::draw_vector_icon(
+                    ui.painter(),
+                    Pos2::new(ui.cursor().left() + 8.0, ui.cursor().center().y),
+                    theme::ICON_SM,
+                    VectorIcon::Search,
+                    TEXT_SECONDARY,
+                );
+                ui.add_space(15.0);
+                let edit = ui.add(
+                    egui::TextEdit::singleline(state.filter_search)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Tìm tên hoặc mã loại điểm...")
+                        .desired_width(ui.available_width() - 30.0)
+                        .text_color(TEXT_PRIMARY),
+                );
+                if edit.changed() {
+                    actions.push(SidebarAction::SearchChanged);
+                }
+                if !state.filter_search.is_empty()
+                    && icon_button(ui, VectorIcon::Close, "Xóa tìm kiếm").clicked()
+                {
+                    state.filter_search.clear();
+                    actions.push(SidebarAction::SearchChanged);
+                }
+                edit.has_focus()
+            })
+            .inner
+        });
+    if output.inner {
+        ui.painter().rect_stroke(
+            output.response.rect,
+            CornerRadius::same(theme::RADIUS_PILL),
+            Stroke::new(1.0, GOLD_PRIMARY),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn draw_regions(ui: &mut egui::Ui, state: &mut SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
+    let selected = state
+        .area_items
+        .iter()
+        .filter(|area| state.visible_area_ids.contains(&area.area_id))
+        .count();
+
+    ui.horizontal(|ui| {
+        let toggle = disclosure_button(ui, *state.regions_expanded, "Thu gọn hoặc mở rộng khu vực");
+        if toggle.clicked() {
+            *state.regions_expanded = !*state.regions_expanded;
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "Khu Vực Teyvat ({}/{})",
+                selected,
+                state.area_items.len()
+            ))
+            .size(12.5)
+            .strong()
+            .color(GOLD_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if compact_link(ui, "Bỏ chọn").clicked() {
+                actions.push(SidebarAction::ClearAreas);
+            }
+            if compact_link(ui, "Tất cả").clicked() {
+                actions.push(SidebarAction::SelectAllAreas);
+            }
+        });
+    });
+
+    if *state.regions_expanded && !state.area_items.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for area in state.area_items {
+                let active = state.visible_area_ids.contains(&area.area_id);
+                let response = region_chip(ui, area, active);
+                if response.clicked() {
+                    actions.push(SidebarAction::ToggleArea(area.area_id));
+                }
+                if response.secondary_clicked() {
+                    actions.push(SidebarAction::SoloArea(area.area_id));
+                }
+            }
+        });
+    }
+}
+
+fn region_chip(ui: &mut egui::Ui, area: &SidebarAreaItem, active: bool) -> egui::Response {
+    let label = format!("{} ({})", area.name, area.count);
+    let galley = ui.painter().layout_no_wrap(
+        label.clone(),
+        egui::FontId::proportional(11.0),
+        if active { GOLD_BRIGHT } else { TEXT_SECONDARY },
+    );
+    let size = galley.size() + Vec2::new(16.0, 8.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_PILL),
+        if active {
+            BG_SURFACE_ACTIVE
+        } else {
+            BG_SURFACE
+        },
+        Stroke::new(
+            1.0,
+            if active || hovered {
+                GOLD_PRIMARY
+            } else {
+                BORDER_SUBTLE
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        if active { GOLD_BRIGHT } else { TEXT_SECONDARY },
+    );
+    response.on_hover_text(format!(
+        "{} ({} điểm)\nClick: bật/tắt · Chuột phải: chỉ hiện vùng này",
+        area.name, area.count
+    ))
+}
+
+fn compact_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).size(10.5).color(GOLD_PRIMARY)).frame(false),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn disclosure_button(ui: &mut egui::Ui, expanded: bool, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let center = rect.center();
+    let color = if response.hovered() {
+        GOLD_BRIGHT
+    } else {
+        TEXT_SECONDARY
+    };
+    let points = if expanded {
+        [
+            Pos2::new(center.x - 4.0, center.y - 2.0),
+            Pos2::new(center.x, center.y + 2.0),
+            Pos2::new(center.x + 4.0, center.y - 2.0),
+        ]
+    } else {
+        [
+            Pos2::new(center.x - 2.0, center.y - 4.0),
+            Pos2::new(center.x + 2.0, center.y),
+            Pos2::new(center.x - 2.0, center.y + 4.0),
+        ]
+    };
+    ui.painter()
+        .line_segment([points[0], points[1]], Stroke::new(1.8, color));
+    ui.painter()
+        .line_segment([points[1], points[2]], Stroke::new(1.8, color));
+    response.on_hover_text(tooltip)
+}
+
+fn draw_category_grid(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let query = state.filter_search.trim().to_lowercase();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for group in state.filter_groups {
+                let filtered: Vec<&SidebarFilterItem> = group
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        query.is_empty()
+                            || item.search_name.to_lowercase().contains(&query)
+                            || item.label_id.to_string().contains(&query)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    continue;
+                }
+                let expanded =
+                    !query.is_empty() || !state.collapsed_groups.contains(&group.group_key);
+                let active_count = count_active_in_group(&filtered, state.visible_label_ids);
+
+                ui.horizontal(|ui| {
+                    let chevron = disclosure_button(
+                        ui,
+                        expanded,
+                        if expanded {
+                            "Thu gọn nhóm"
+                        } else {
+                            "Mở rộng nhóm"
+                        },
+                    );
+                    if chevron.clicked() && query.is_empty() {
+                        if expanded {
+                            state.collapsed_groups.insert(group.group_key.clone());
+                        } else {
+                            state.collapsed_groups.remove(&group.group_key);
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(&group.title)
+                            .strong()
+                            .size(12.5)
+                            .color(GOLD_PRIMARY),
+                    );
+                    egui::Frame::NONE
+                        .fill(BG_VOID)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{active_count}/{}", filtered.len()))
+                                    .size(10.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if compact_link(ui, "Bật/Tắt").clicked() {
+                            actions.push(SidebarAction::ToggleGroupLabels(group.group_key.clone()));
+                        }
+                    });
+                });
+
+                if expanded {
+                    let card_width = ((ui.available_width() - 6.0) * 0.5).max(0.0);
+                    for row in filtered.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for item in row {
+                                draw_label_card(ui, card_width, item, state, actions);
+                            }
+                            if row.len() == 1 {
+                                ui.allocate_exact_size(Vec2::new(card_width, 46.0), Sense::hover());
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+                ui.add_space(4.0);
+            }
+        });
+}
+
+fn draw_label_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    item: &SidebarFilterItem,
+    state: &SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let active = state.visible_label_ids.contains(&item.label_id);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_MD),
+        if hovered {
+            BG_SURFACE_HOVER
+        } else if active {
+            BG_SURFACE_ACTIVE
+        } else {
+            BG_SURFACE
+        },
+        Stroke::new(
+            if active || hovered { 1.2 } else { 1.0 },
+            if active || hovered {
+                GOLD_PRIMARY
+            } else {
+                BORDER_SUBTLE
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    if active {
+        ui.painter().rect_filled(
+            Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 3.0, rect.bottom())),
+            CornerRadius::same(theme::RADIUS_MD),
+            GOLD_PRIMARY,
+        );
+    }
+
+    let medallion = Rect::from_center_size(
+        Pos2::new(rect.left() + 24.0, rect.center().y),
+        Vec2::splat(30.0),
+    );
+    ui.painter()
+        .circle_filled(medallion.center(), 15.0, BG_VOID);
+    ui.painter().circle_stroke(
+        medallion.center(),
+        14.5,
+        Stroke::new(1.0, if active { GOLD_PRIMARY } else { GOLD_MUTED }),
+    );
+    if let Some(texture) = state.sidebar_icon_textures.get(&item.label_id) {
+        let texture_size = texture.resolution_vec2();
+        let image_size = texture_size * (22.0 / texture_size.x.max(texture_size.y).max(1.0));
+        let image_rect = Rect::from_center_size(medallion.center(), image_size);
+        ui.painter().image(
+            texture.id(),
+            image_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().circle_filled(
+            medallion.center(),
+            4.0,
+            if active { GOLD_BRIGHT } else { ANEMO_ACCENT },
+        );
+    }
+
+    let name = truncate_chars(&item.name, 14);
+    let text_left = rect.left() + 45.0;
+    let text_right = rect.right() - 6.0;
+    let name_galley = ui.painter().layout(
+        name,
+        egui::FontId::proportional(11.0),
+        if active { GOLD_BRIGHT } else { TEXT_PRIMARY },
+        (text_right - text_left).max(10.0),
+    );
+    ui.painter().galley(
+        Pos2::new(text_left, rect.top() + 6.0),
+        name_galley,
+        if active { GOLD_BRIGHT } else { TEXT_PRIMARY },
+    );
+    ui.painter().text(
+        Pos2::new(text_left, rect.bottom() - 8.0),
+        egui::Align2::LEFT_BOTTOM,
+        item.count.to_string(),
+        egui::FontId::proportional(10.0),
+        if active { GOLD_PRIMARY } else { TEXT_SECONDARY },
+    );
+    if response.clicked() {
+        actions.push(SidebarAction::ToggleLabel(item.label_id));
+    }
+    response.on_hover_text(format!(
+        "{}\n{} điểm · ID: {}\n{}",
+        item.name, item.count, item.label_id, item.parent_key
+    ));
+}
+
+fn draw_locator_tab(ui: &mut egui::Ui, state: &SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
+    ui.add_space(8.0);
+    let live_label = if state.is_live {
+        "Dừng theo dõi Live [L]"
+    } else {
+        "Theo dõi Live [L]"
+    };
+    let live_response = if state.is_live {
+        status_button(
+            ui,
+            live_label,
+            STATUS_LIVE_BG,
+            STATUS_LIVE_FG,
+            state.locator_ready,
+        )
+    } else {
+        ui.add_enabled_ui(state.locator_ready, |ui| {
+            theme::genshin_pill_button(
+                ui,
+                live_label,
+                false,
+                true,
+                Vec2::new(ui.available_width(), 36.0),
+            )
+        })
+        .inner
+    };
+    if live_response.clicked() {
+        actions.push(SidebarAction::ToggleLive);
+    }
+    ui.add_space(8.0);
+
+    let action_width = (ui.available_width() - 6.0) * 0.5;
+    for (left, right) in [
+        ("Bám Camera [F]", "Định vị ảnh..."),
+        ("Tới vị trí", "Tự ẩn bong bóng"),
+    ] {
+        ui.horizontal(|ui| {
+            let response = action_button(
+                ui,
+                left,
+                state.follow_player && left.starts_with("Bám Camera"),
+                false,
+                Vec2::new(action_width, 32.0),
+                if left.starts_with("Bám Camera") {
+                    state.locator_ready
+                } else {
+                    state.has_player
+                },
+            );
+            if response.clicked() {
+                actions.push(if left.starts_with("Bám Camera") {
+                    SidebarAction::ToggleFollow
+                } else {
+                    SidebarAction::FocusPlayer
+                });
+            }
+
+            let enabled = if right.starts_with("Định vị ảnh") {
+                state.locator_ready && !state.single_locate_busy
+            } else {
+                true
+            };
+            let response = action_button(
+                ui,
+                right,
+                right.starts_with("Tự ẩn") && state.auto_bubble_enabled,
+                false,
+                Vec2::new(action_width, 32.0),
+                enabled,
+            );
+            let response = if right.starts_with("Định vị ảnh") {
+                response.on_hover_text("Chọn ảnh chụp màn hình hoặc minimap (hoặc Ctrl+V)")
+            } else {
+                response
+            };
+            if response.clicked() {
+                actions.push(if right.starts_with("Định vị ảnh") {
+                    SidebarAction::PickImage
+                } else {
+                    SidebarAction::ToggleAutoBubble
+                });
+            }
+        });
+        ui.add_space(4.0);
+    }
+    if action_button(
+        ui,
+        "Bong bóng nổi [B]",
+        false,
+        false,
+        Vec2::new(ui.available_width(), 32.0),
+        true,
+    )
+    .clicked()
+    {
+        actions.push(SidebarAction::EnterBubble);
+    }
+
+    if state.badge_state == LocatorBadgeState::Missing {
+        ui.add_space(8.0);
+        if status_button(
+            ui,
+            "Tạo index từ tile cache",
+            STATUS_WARN_BG,
+            STATUS_WARN_FG,
+            true,
+        )
+        .clicked()
+        {
+            actions.push(SidebarAction::BuildIndex);
+        }
+    }
+
+    let hz = state.scan_hz.clamp(MIN_SCAN_HZ, MAX_SCAN_HZ);
+    let interval_ms = (1000.0 / hz).round() as u32;
+    ui.add_space(8.0);
+    theme::genshin_card_frame(false).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(format!("Tần số quét: {:.1} Hz ({} ms)", hz, interval_ms))
+                .size(12.0)
+                .strong()
+                .color(GOLD_PRIMARY),
+        );
+        let mut slider_hz = hz;
+        if ui
+            .add(
+                egui::Slider::new(&mut slider_hz, MIN_SCAN_HZ..=MAX_SCAN_HZ)
+                    .step_by(0.5)
+                    .show_value(false),
+            )
+            .changed()
+        {
+            actions.push(SidebarAction::SetScanHz(slider_hz));
+        }
+        ui.horizontal(|ui| {
+            for preset in [1.0_f32, 2.0, 4.0, 8.0, 10.0] {
+                if theme::genshin_pill_button(
+                    ui,
+                    &format!("{}Hz", preset as u32),
+                    (hz - preset).abs() < 0.01,
+                    false,
+                    Vec2::new(46.0, 25.0),
+                )
+                .clicked()
+                {
+                    actions.push(SidebarAction::SetScanHz(preset));
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    let status_card = theme::genshin_card_frame(false).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(state.locator_status_text)
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+        );
+    });
+    ui.painter().line_segment(
+        [
+            status_card.response.rect.left_top(),
+            status_card.response.rect.left_bottom(),
+        ],
+        Stroke::new(2.0, GOLD_PRIMARY),
+    );
+}
+
+fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    primary: bool,
+    size: Vec2,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        theme::genshin_pill_button(ui, label, active, primary, size)
+    })
+    .inner
+}
+
+fn status_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    foreground: Color32,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+        let hovered = response.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme::RADIUS_PILL),
+            if hovered {
+                fill.gamma_multiply(1.25)
+            } else {
+                fill
+            },
+            Stroke::new(1.0, foreground),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            foreground,
+        );
+        response
+    })
+    .inner
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+fn count_active_in_group(items: &[&SidebarFilterItem], visible_ids: &HashSet<i64>) -> usize {
+    items
+        .iter()
+        .filter(|item| visible_ids.contains(&item.label_id))
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_preserves_multibyte_vietnamese() {
+        assert_eq!(truncate_chars("Định vị nhân vật", 7), "Định vị…");
+        assert_eq!(truncate_chars("Bản đồ", 20), "Bản đồ");
+    }
+
+    #[test]
+    fn counts_visible_labels_in_filtered_group() {
+        let items = vec![
+            SidebarFilterItem {
+                label_id: 1,
+                name: "Một".to_owned(),
+                search_name: "mot".to_owned(),
+                count: 2,
+                parent_key: "group".to_owned(),
+            },
+            SidebarFilterItem {
+                label_id: 2,
+                name: "Hai".to_owned(),
+                search_name: "hai".to_owned(),
+                count: 3,
+                parent_key: "group".to_owned(),
+            },
+        ];
+        let visible = HashSet::from([2]);
+        assert_eq!(
+            count_active_in_group(&items.iter().collect::<Vec<_>>(), &visible),
+            1
+        );
+    }
+
+    #[test]
+    fn sidebar_renders_both_tabs_headlessly() {
+        let context = egui::Context::default();
+        let mut filter_search = String::new();
+        let mut collapsed_groups = HashSet::new();
+        let mut regions_expanded = true;
+        let areas = vec![SidebarAreaItem {
+            area_id: 1,
+            name: "Mondstadt".to_owned(),
+            count: 5,
+        }];
+        let groups = vec![SidebarFilterGroup {
+            group_key: "resources".to_owned(),
+            title: "Tài nguyên".to_owned(),
+            items: vec![SidebarFilterItem {
+                label_id: 1,
+                name: "Hoa Cecilia".to_owned(),
+                search_name: "hoa cecilia".to_owned(),
+                count: 5,
+                parent_key: "resources".to_owned(),
+            }],
+        }];
+        let visible_areas = HashSet::from([1]);
+        let visible_labels = HashSet::from([1]);
+        let textures = HashMap::new();
+
+        for (tab, badge_state) in [
+            (SidebarTab::Markers, LocatorBadgeState::Live),
+            (SidebarTab::Markers, LocatorBadgeState::Ready),
+            (SidebarTab::Locator, LocatorBadgeState::Building),
+            (SidebarTab::Locator, LocatorBadgeState::Missing),
+            (SidebarTab::Locator, LocatorBadgeState::Error),
+            (SidebarTab::Locator, LocatorBadgeState::Loading),
+        ] {
+            let mut active_tab = tab;
+            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                let mut state = SidebarState {
+                    active_tab: &mut active_tab,
+                    filter_search: &mut filter_search,
+                    collapsed_groups: &mut collapsed_groups,
+                    regions_expanded: &mut regions_expanded,
+                    badge_state,
+                    locator_ready: true,
+                    is_live: false,
+                    follow_player: false,
+                    has_player: true,
+                    single_locate_busy: false,
+                    auto_bubble_enabled: false,
+                    scan_hz: 4.0,
+                    locator_status_text: "Định vị sẵn sàng",
+                    visible_markers_count: 5,
+                    selected_labels_count: 1,
+                    total_labels_count: 1,
+                    area_items: &areas,
+                    visible_area_ids: &visible_areas,
+                    filter_groups: &groups,
+                    visible_label_ids: &visible_labels,
+                    sidebar_icon_textures: &textures,
+                };
+                let _ = draw_genshin_sidebar(ui, &mut state);
+            });
+        }
+    }
 }

@@ -6,7 +6,9 @@ mod capture;
 mod config;
 mod data;
 mod locator;
+mod route;
 mod theme;
+mod tray;
 mod ui_overlay;
 mod ui_sidebar;
 
@@ -59,6 +61,10 @@ fn main() -> eframe::Result<()> {
         .with_title("Teyvat Interactive Map Viewer")
         .with_min_inner_size([960.0, 600.0])
         .with_transparent(true);
+
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/app_icon.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
 
     if let Some([wx, wy, ww, wh]) = settings.window {
         viewport = viewport

@@ -1,8 +1,10 @@
 use crate::config::{
     MARKER_PIN_TIP_Y, MAX_SCAN_HZ, MIN_SCAN_HZ, TILE_SIZE,
 };
-use crate::data::{Marker, MarkerIndex};
-use crate::locator::{shortest_angle_diff, wrap_angle_rad};
+use crate::data::{
+    marker_matches_underground_filter, Marker, MarkerIndex, UndergroundData,
+};
+use crate::route::{paint_route_overlay, ActiveRoute, RoutePaintStyle};
 use crate::theme;
 use eframe::egui::{
     self, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2,
@@ -46,6 +48,9 @@ pub enum AppCommand {
     DisableAutoBubble,
     RequestTile { tx: i32, ty: i32, tz: i32 },
     RequestMarkerTexture { label_id: i64, icon_size: i32, underground: bool },
+    RequestUndergroundOverlay { floor_id: i64, url: String },
+    PinNextRouteNode,
+    ClearRoute,
     QuitApp,
 }
 
@@ -56,10 +61,10 @@ pub struct SharedMapView {
     pub tile_max_z: i32,
     pub center: [f64; 2],
     pub player_pos: Option<[f64; 2]>,
-    pub camera_heading_rad: Option<f32>,
     pub player_footprint_r: f64,
     pub show_markers: bool,
     pub show_underground: bool,
+    pub underground_depth: u8,
     pub show_pinned_markers: bool,
     pub visible_label_ids: HashSet<i64>,
     pub visible_area_ids: HashSet<i64>,
@@ -68,9 +73,12 @@ pub struct SharedMapView {
     pub area_filter_active: bool,
     pub markers: Vec<Marker>,
     pub marker_index: Option<MarkerIndex>,
+    pub underground_data: UndergroundData,
     pub tile_textures: LruCache<(i32, i32, i32), TextureHandle>,
+    pub underground_textures: HashMap<i64, TextureHandle>,
     pub marker_textures: HashMap<(i64, i32, bool), TextureHandle>,
     pub marker_pin_aspect: f32,
+    pub active_route: Option<ActiveRoute>,
     pub is_live: bool,
     pub scan_hz: f32,
 
@@ -88,7 +96,6 @@ pub struct SharedMapView {
     press_win_pos: [f32; 2],
     applied_hwnd: isize,
     applied_diameter: i32,
-    bubble_camera_heading_display: Option<f32>,
 }
 
 impl SharedMapView {
@@ -100,10 +107,10 @@ impl SharedMapView {
             tile_max_z: 0,
             center: [0.0, 0.0],
             player_pos: None,
-            camera_heading_rad: None,
             player_footprint_r: 0.0,
             show_markers: true,
             show_underground: false,
+            underground_depth: 1,
             show_pinned_markers: true,
             visible_label_ids: HashSet::new(),
             visible_area_ids: HashSet::new(),
@@ -112,9 +119,12 @@ impl SharedMapView {
             area_filter_active: false,
             markers: Vec::new(),
             marker_index: None,
+            underground_data: UndergroundData::default(),
             tile_textures: LruCache::new(std::num::NonZeroUsize::new(800).unwrap()),
+            underground_textures: HashMap::new(),
             marker_textures: HashMap::new(),
             marker_pin_aspect: 124.0 / 134.0,
+            active_route: None,
             is_live: false,
             scan_hz,
             bubble_active: false,
@@ -128,7 +138,6 @@ impl SharedMapView {
             press_win_pos: [100.0, 100.0],
             applied_hwnd: 0,
             applied_diameter: 0,
-            bubble_camera_heading_display: None,
         }
     }
 
@@ -214,72 +223,6 @@ fn get_cursor_screen_xy() -> Option<[i32; 2]> {
             None
         }
     }
-}
-
-/// Smoothly advances `display` toward `target` along the shortest angular arc.
-/// Returns `(angle_to_draw, needs_repaint)`.
-pub fn step_heading_smooth(
-    display: &mut Option<f32>,
-    target: Option<f32>,
-    dt: f32,
-) -> (f32, bool) {
-    let Some(t_raw) = target else {
-        return (display.unwrap_or(0.0), false);
-    };
-    let t = wrap_angle_rad(t_raw);
-    let Some(cur) = *display else {
-        *display = Some(t);
-        return (t, false);
-    };
-    let diff = shortest_angle_diff(cur, t);
-    if diff.abs() < 0.005 {
-        *display = Some(t);
-        return (t, false);
-    }
-    let alpha = 1.0 - (-dt.clamp(0.001, 0.05) * 18.0).exp();
-    let next = wrap_angle_rad(cur + diff * alpha);
-    *display = Some(next);
-    (next, true)
-}
-
-/// Draws the translucent Genshin-style camera FOV light cone (~88° sector)
-/// rotated independently to `heading_rad` (`0.0` = North `-y`, `+PI/2` = East `+x`).
-pub fn draw_camera_fov_cone(painter: &Painter, center: Pos2, heading_rad: f32, radius: f32) {
-    if radius <= 2.0 {
-        return;
-    }
-    const SEG: usize = 24;
-    let half_fov = 44.0f32.to_radians();
-    let r1 = radius * 0.52;
-    let r2 = radius;
-
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, Color32::from_rgba_unmultiplied(235, 248, 255, 135));
-
-    let mid_col = Color32::from_rgba_unmultiplied(220, 242, 255, 68);
-    for i in 0..=SEG {
-        let frac = (i as f32 / SEG as f32) * 2.0 - 1.0;
-        let ang = heading_rad + frac * half_fov;
-        let pt = Pos2::new(center.x + r1 * ang.sin(), center.y - r1 * ang.cos());
-        mesh.colored_vertex(pt, mid_col);
-    }
-
-    let outer_col = Color32::from_rgba_unmultiplied(210, 238, 255, 0);
-    for i in 0..=SEG {
-        let frac = (i as f32 / SEG as f32) * 2.0 - 1.0;
-        let ang = heading_rad + frac * half_fov;
-        let pt = Pos2::new(center.x + r2 * ang.sin(), center.y - r2 * ang.cos());
-        mesh.colored_vertex(pt, outer_col);
-    }
-
-    let mid_start = 1u32;
-    let outer_start = mid_start + (SEG as u32 + 1);
-    for i in 0..SEG as u32 {
-        mesh.add_triangle(0, mid_start + i, mid_start + i + 1);
-        mesh.add_triangle(mid_start + i, outer_start + i, outer_start + i + 1);
-        mesh.add_triangle(mid_start + i, outer_start + i + 1, mid_start + i + 1);
-    }
-    painter.add(Shape::mesh(mesh));
 }
 
 pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapView>>) {
@@ -403,9 +346,16 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
 
             // Right-click context menu
             resp.context_menu(|ui| {
-                let (is_live, cur_hz, cur_dia) = {
+                let (is_live, cur_hz, cur_dia, route_progress) = {
                     let st = shared_clone.lock().unwrap();
-                    (st.is_live, st.scan_hz, st.bubble_diameter)
+                    let rp = st.active_route.as_ref().map(|r| {
+                        (
+                            r.completed_count(&st.pinned_marker_ids),
+                            r.total_initial_nodes,
+                            r.next_target(&st.pinned_marker_ids).map(|(ord, _)| ord),
+                        )
+                    });
+                    (st.is_live, st.scan_hz, st.bubble_diameter, rp)
                 };
 
                 ui.label(
@@ -415,8 +365,49 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
                 );
                 theme::draw_ornate_divider(ui);
 
+                if let Some((done, total, next_ord)) = route_progress {
+                    ui.label(
+                        egui::RichText::new(format!("Route điều hướng: {done}/{total}"))
+                            .size(11.5)
+                            .strong()
+                            .color(theme::ANEMO_ACCENT),
+                    );
+                    if let Some(ord) = next_ord {
+                        if ui
+                            .button(
+                                egui::RichText::new(format!(
+                                    "Đã nhặt mục tiêu #{ord} (Ctrl+G)"
+                                ))
+                                .color(theme::GOLD_BRIGHT),
+                            )
+                            .clicked()
+                        {
+                            shared_clone
+                                .lock()
+                                .unwrap()
+                                .commands
+                                .push(AppCommand::PinNextRouteNode);
+                            wake_root = true;
+                            ui.close();
+                        }
+                    }
+                    if ui.button("Hủy route").clicked() {
+                        shared_clone
+                            .lock()
+                            .unwrap()
+                            .commands
+                            .push(AppCommand::ClearRoute);
+                        wake_root = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+
                 if ui
-                    .button(egui::RichText::new("Mở bản đồ đầy đủ").color(theme::TEXT_PRIMARY))
+                    .button(
+                        egui::RichText::new("Mở bản đồ đầy đủ (Ctrl+M)")
+                            .color(theme::TEXT_PRIMARY),
+                    )
                     .clicked()
                 {
                     shared_clone.lock().unwrap().commands.push(AppCommand::RestoreFromBubble);
@@ -498,15 +489,10 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
             });
 
             // Paint circular map content inside the yellow footprint ring
-            let dt = b_ctx.input(|i| i.stable_dt);
             let painter = ui.painter_at(rect);
-            let (need_tiles, animating_heading) =
-                paint_bubble_contents(&painter, rect, margin, &shared_clone, dt);
+            let need_tiles = paint_bubble_contents(&painter, rect, margin, &shared_clone);
             if wake_root || need_tiles {
                 b_ctx.request_repaint_of(ViewportId::ROOT);
-            }
-            if animating_heading {
-                b_ctx.request_repaint();
             }
         });
     });
@@ -517,8 +503,7 @@ fn paint_bubble_contents(
     rect: Rect,
     margin: f32,
     shared: &Arc<Mutex<SharedMapView>>,
-    dt: f32,
-) -> (bool, bool) {
+) -> bool {
     let center_ui = rect.center();
     let bubble_r = (rect.width().min(rect.height()) * 0.5 - margin).max(20.0);
 
@@ -562,6 +547,11 @@ fn paint_bubble_contents(
     let ty_max = ty_max.min(max_ty);
 
     let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let tile_tint = if st.show_underground {
+        Color32::from_gray(125)
+    } else {
+        Color32::WHITE
+    };
     let mut missing_tiles = Vec::new();
 
     // Circularly mask tiles & markers by checking bounding distance or painting clipped quads.
@@ -576,13 +566,13 @@ fn paint_bubble_contents(
             let tile_rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::splat(draw_size + 0.75));
 
             if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)).cloned() {
-                painter.image(tex.id(), tile_rect, full_uv, Color32::WHITE);
+                painter.image(tex.id(), tile_rect, full_uv, tile_tint);
             } else {
                 let fb_info = st
                     .load_tile_fallback(tx, ty, tz)
                     .map(|(tex, uv)| (tex.id(), uv));
                 if let Some((tex_id, uv)) = fb_info {
-                    painter.image(tex_id, tile_rect, uv, Color32::WHITE);
+                    painter.image(tex_id, tile_rect, uv, tile_tint);
                 } else {
                     painter.rect_filled(tile_rect, CornerRadius::ZERO, theme::BG_PANEL);
                 }
@@ -594,6 +584,36 @@ fn paint_bubble_contents(
     let mut had_missing = !missing_tiles.is_empty();
     for (tx, ty, tz) in missing_tiles {
         st.commands.push(AppCommand::RequestTile { tx, ty, tz });
+    }
+
+    // Underground floor overlays
+    if st.show_underground && !st.underground_data.floors.is_empty() {
+        let mut pending_overlay_reqs: Vec<AppCommand> = Vec::new();
+        for fl in &st.underground_data.floors {
+            if st.underground_depth != 0 && fl.depth != st.underground_depth {
+                continue;
+            }
+            if fl.r_x < left || fl.l_x > right || fl.r_y < top || fl.l_y > bottom {
+                continue;
+            }
+            if let Some(tex) = st.underground_textures.get(&fl.floor_id) {
+                let sx0 = center_ui.x + ((fl.l_x - world_center[0]) * s) as f32;
+                let sy0 = center_ui.y + ((fl.l_y - world_center[1]) * s) as f32;
+                let sx1 = center_ui.x + ((fl.r_x - world_center[0]) * s) as f32;
+                let sy1 = center_ui.y + ((fl.r_y - world_center[1]) * s) as f32;
+                let ov_rect = Rect::from_min_max(Pos2::new(sx0, sy0), Pos2::new(sx1, sy1));
+                painter.image(tex.id(), ov_rect, full_uv, Color32::WHITE);
+            } else {
+                pending_overlay_reqs.push(AppCommand::RequestUndergroundOverlay {
+                    floor_id: fl.floor_id,
+                    url: fl.overlay_url.clone(),
+                });
+            }
+        }
+        if !pending_overlay_reqs.is_empty() {
+            had_missing = true;
+            st.commands.extend(pending_overlay_reqs);
+        }
     }
 
     // Markers inside circle
@@ -608,7 +628,12 @@ fn paint_bubble_contents(
         let mut pending_marker_reqs: Vec<AppCommand> = Vec::new();
         for idx in indices {
             let m = &st.markers[idx];
-            if !st.show_underground && m.underground {
+            if !marker_matches_underground_filter(
+                m,
+                st.show_underground,
+                st.underground_depth,
+                &st.underground_data.floor_depth_by_id,
+            ) {
                 continue;
             }
             if st.filter_active && !st.visible_label_ids.contains(&m.label_id) {
@@ -685,13 +710,31 @@ fn paint_bubble_contents(
         st.commands.extend(pending_marker_reqs);
     }
 
-    // Center camera FOV cone + player beacon
-    let target_cam = st.camera_heading_rad;
-    let (cam_heading_rad, animating_cam) =
-        step_heading_smooth(&mut st.bubble_camera_heading_display, target_cam, dt);
-    if target_cam.is_some() || st.bubble_camera_heading_display.is_some() {
-        draw_camera_fov_cone(painter, center_ui, cam_heading_rad, bubble_r * 0.88);
+    // Active navigation route overlay (elastic player->next leg + fixed remaining route + rim pointer)
+    if let Some(route) = &st.active_route {
+        let style = RoutePaintStyle {
+            clip_circle: Some((center_ui, (bubble_r - 4.0).max(12.0))),
+            show_node_badges: true,
+            show_offscreen_rim_pointer: true,
+            line_width: 2.2,
+            active_line_width: 2.6,
+        };
+        paint_route_overlay(
+            painter,
+            route,
+            &st.pinned_marker_ids,
+            st.player_pos,
+            |wx, wy| {
+                Pos2::new(
+                    center_ui.x + ((wx - world_center[0]) * s) as f32,
+                    center_ui.y + ((wy - world_center[1]) * s) as f32,
+                )
+            },
+            &style,
+        );
     }
+
+    // Center player beacon
     painter.circle_filled(
         center_ui,
         11.0,
@@ -781,7 +824,7 @@ fn paint_bubble_contents(
         painter.circle_stroke(dot, 5.6, Stroke::new(1.2, theme::GOLD_PRIMARY));
         painter.circle_filled(dot, 3.3, theme::STATUS_LIVE_FG);
     }
-    (had_missing, animating_cam)
+    had_missing
 }
 
 #[cfg(test)]
@@ -805,36 +848,34 @@ mod tests {
     }
 
     #[test]
-    fn heading_smooth_takes_shortest_arc_and_stops_repaint() {
-        let mut display = Some(170.0f32.to_radians());
-        let target = Some((-170.0f32).to_radians());
-        let (first, need_repaint) = step_heading_smooth(&mut display, target, 0.016);
-        assert!(need_repaint);
-        let deg = first.to_degrees();
-        assert!(
-            deg > 170.0 || deg < -170.0,
-            "expected shortest arc through +-180, got {deg}"
-        );
-
-        let mut converged = false;
-        for _ in 0..120 {
-            let (_, repaint) = step_heading_smooth(&mut display, target, 0.016);
-            if !repaint {
-                converged = true;
-                break;
-            }
-        }
-        assert!(converged, "heading smoothing should converge and stop repainting");
-    }
-
-    #[test]
     fn paint_bubble_contents_runs_headlessly_and_produces_shapes() {
         let ctx = egui::Context::default();
-        let shared = Arc::new(Mutex::new(SharedMapView::new(220.0, None, 2.0)));
+        let mut view = SharedMapView::new(220.0, None, 2.0);
+        view.player_pos = Some([100.0, 100.0]);
+        view.active_route = Some(ActiveRoute {
+            nodes: vec![
+                crate::route::RouteNode {
+                    marker_id: 1,
+                    label_id: 10,
+                    x: 130.0,
+                    y: 110.0,
+                    underground: false,
+                },
+                crate::route::RouteNode {
+                    marker_id: 2,
+                    label_id: 10,
+                    x: 400.0,
+                    y: 120.0,
+                    underground: false,
+                },
+            ],
+            total_initial_nodes: 2,
+        });
+        let shared = Arc::new(Mutex::new(view));
         let output = ctx.run_ui(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let _ = paint_bubble_contents(ui.painter(), rect, 6.0, &shared, 1.0 / 60.0);
+                let _ = paint_bubble_contents(ui.painter(), rect, 6.0, &shared);
             });
         });
 

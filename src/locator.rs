@@ -46,14 +46,12 @@ pub struct ExtractedMinimap {
     pub r: i32,
     pub mode: String,
     pub has_cyan_arrow: bool,
-    pub camera_heading_rad: Option<f32>,
 }
 
 pub struct TrackingSession {
     pub last_z0: (f64, f64),
     pub last_scale_z1: f64,
     pub last_crop_gray: Option<Mat>,
-    pub last_camera_heading_rad: Option<f32>,
     pub last_anchor_ts: Instant,
     pub odometry_streak: u32,
     pub lost_frames: u32,
@@ -68,7 +66,6 @@ pub struct LocateResult {
     pub scale_z1: f64,
     pub scale_z0: f64,
     pub angle_deg: f64,
-    pub camera_heading_rad: Option<f32>,
     pub inliers: usize,
     pub total_candidates: usize,
     pub reproj_err: f64,
@@ -79,21 +76,6 @@ pub struct LocateResult {
     pub stage: String,
     pub elapsed_ms: f64,
     pub timings: LocateTimings,
-}
-
-const FOV_ANGLE_BINS: usize = 180;
-const FOV_RAD_SAMPLES: usize = 36;
-
-fn fov_angle_dirs() -> &'static [(f32, f32); FOV_ANGLE_BINS] {
-    static DIRS: std::sync::OnceLock<[(f32, f32); FOV_ANGLE_BINS]> = std::sync::OnceLock::new();
-    DIRS.get_or_init(|| {
-        let mut arr = [(0.0f32, 0.0f32); FOV_ANGLE_BINS];
-        for (i, slot) in arr.iter_mut().enumerate() {
-            let theta = i as f32 * std::f32::consts::TAU / FOV_ANGLE_BINS as f32;
-            *slot = (theta.sin(), -theta.cos());
-        }
-        arr
-    })
 }
 
 fn find_cyan_arrow_centroid(
@@ -161,36 +143,6 @@ fn find_cyan_arrow_centroid(
         }
     }
     Ok(None)
-}
-
-/// Wraps an angle in radians into `(-PI, PI]`.
-pub fn wrap_angle_rad(a: f32) -> f32 {
-    let mut w = (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-    if w <= -std::f32::consts::PI {
-        w += std::f32::consts::TAU;
-    }
-    w
-}
-
-/// Shortest signed angular difference `to - from` wrapped into `(-PI, PI]`.
-pub fn shortest_angle_diff(from: f32, to: f32) -> f32 {
-    wrap_angle_rad(to - from)
-}
-
-fn smooth_tracker_heading(prev: Option<f32>, raw: Option<f32>) -> Option<f32> {
-    let Some(r) = raw else {
-        return prev;
-    };
-    let r_wrapped = wrap_angle_rad(r);
-    let Some(p) = prev else {
-        return Some(r_wrapped);
-    };
-    let diff = shortest_angle_diff(p, r_wrapped);
-    if diff.abs() < 0.035 {
-        Some(wrap_angle_rad(p + diff * 0.25))
-    } else {
-        Some(r_wrapped)
-    }
 }
 
 pub fn locator_z0_to_map_xy(x_z0: f64, y_z0: f64, origin: [f64; 2]) -> [f64; 2] {
@@ -931,12 +883,6 @@ impl TeyvatMinimapLocator {
             }
         }
 
-        let camera_heading_rad = if has_cyan_arrow {
-            Self::estimate_camera_fov_heading(&crop_gray, &crop_hsv, r)
-        } else {
-            None
-        };
-
         Ok(ExtractedMinimap {
             crop_gray,
             mask_u8,
@@ -945,155 +891,7 @@ impl TeyvatMinimapLocator {
             r,
             mode,
             has_cyan_arrow,
-            camera_heading_rad,
         })
-    }
-
-    /// Estimates the camera look direction (compass bearing in radians, `0` = North, `+PI/2` = East)
-    /// from the translucent ~88° FOV light cone using signed radial-edge detection across polar rays.
-    pub fn estimate_camera_fov_heading(
-        crop_gray: &Mat,
-        crop_hsv: &Mat,
-        r: i32,
-    ) -> Option<f32> {
-        let side = (2 * r) as usize;
-        if r < 24
-            || crop_gray.cols() < 2 * r
-            || crop_gray.rows() < 2 * r
-            || crop_hsv.cols() < 2 * r
-            || crop_hsv.rows() < 2 * r
-            || !crop_gray.is_continuous()
-            || !crop_hsv.is_continuous()
-        {
-            return None;
-        }
-        let g_stride = crop_gray.cols() as usize;
-        let h_stride = crop_hsv.cols() as usize;
-        let g_bytes = crop_gray.data_bytes().ok()?;
-        let hsv_bytes = crop_hsv.data_bytes().ok()?;
-        if g_bytes.len() < side * g_stride || hsv_bytes.len() < side * h_stride * 3 {
-            return None;
-        }
-
-        let dirs = fov_angle_dirs();
-        let r_f = r as f32;
-        let r_min = 0.22 * r_f;
-        let r_max = 0.80 * r_f;
-
-        let mut pol_g = vec![0.0f32; FOV_RAD_SAMPLES * FOV_ANGLE_BINS];
-        let mut pol_s = vec![0.0f32; FOV_RAD_SAMPLES * FOV_ANGLE_BINS];
-        let mut pol_valid = vec![false; FOV_RAD_SAMPLES * FOV_ANGLE_BINS];
-
-        let max_coord = (2 * r - 2) as f32;
-        for ri in 0..FOV_RAD_SAMPLES {
-            let rad = r_min + (r_max - r_min) * (ri as f32 / (FOV_RAD_SAMPLES - 1) as f32);
-            let row_off = ri * FOV_ANGLE_BINS;
-            for (ai, &(dx, dy)) in dirs.iter().enumerate() {
-                let fx = (r_f + rad * dx).clamp(0.0, max_coord);
-                let fy = (r_f + rad * dy).clamp(0.0, max_coord);
-                let x0 = fx.floor() as usize;
-                let y0 = fy.floor() as usize;
-                let wx = fx - x0 as f32;
-                let wy = fy - y0 as f32;
-                let w00 = (1.0 - wx) * (1.0 - wy);
-                let w10 = wx * (1.0 - wy);
-                let w01 = (1.0 - wx) * wy;
-                let w11 = wx * wy;
-
-                let gi00 = y0 * g_stride + x0;
-                let gi10 = gi00 + 1;
-                let gi01 = (y0 + 1) * g_stride + x0;
-                let gi11 = gi01 + 1;
-                let g = g_bytes[gi00] as f32 * w00
-                    + g_bytes[gi10] as f32 * w10
-                    + g_bytes[gi01] as f32 * w01
-                    + g_bytes[gi11] as f32 * w11;
-
-                let hi00 = (y0 * h_stride + x0) * 3;
-                let hi10 = hi00 + 3;
-                let hi01 = ((y0 + 1) * h_stride + x0) * 3;
-                let hi11 = hi01 + 3;
-                let s = hsv_bytes[hi00 + 1] as f32 * w00
-                    + hsv_bytes[hi10 + 1] as f32 * w10
-                    + hsv_bytes[hi01 + 1] as f32 * w01
-                    + hsv_bytes[hi11 + 1] as f32 * w11;
-                let v = hsv_bytes[hi00 + 2] as f32 * w00
-                    + hsv_bytes[hi10 + 2] as f32 * w10
-                    + hsv_bytes[hi01 + 2] as f32 * w01
-                    + hsv_bytes[hi11 + 2] as f32 * w11;
-
-                let idx = row_off + ai;
-                pol_g[idx] = g;
-                pol_s[idx] = s;
-                pol_valid[idx] = !(s < 25.0 && v > 220.0) && !(s > 170.0 && v > 170.0);
-            }
-        }
-
-        const STEP: usize = 2;
-        let mut edge_1d = [0.0f32; FOV_ANGLE_BINS];
-        for a in 0..FOV_ANGLE_BINS {
-            let a_plus = (a + STEP) % FOV_ANGLE_BINS;
-            let a_minus = (a + FOV_ANGLE_BINS - STEP) % FOV_ANGLE_BINS;
-            let mut sum = 0.0f32;
-            let mut cnt = 0u32;
-            for ri in 0..FOV_RAD_SAMPLES {
-                let base = ri * FOV_ANGLE_BINS;
-                let ip = base + a_plus;
-                let im = base + a_minus;
-                if pol_valid[ip] && pol_valid[im] {
-                    let rad_w = 1.3 - 0.6 * (ri as f32 / (FOV_RAD_SAMPLES - 1) as f32);
-                    let diff_g = (pol_g[ip] - pol_g[im]).clamp(-22.0, 22.0);
-                    let drop_s = (pol_s[im] - pol_s[ip]).clamp(-25.0, 25.0);
-                    sum += (diff_g + 0.35 * drop_s) * rad_w;
-                    cnt += 1;
-                }
-            }
-            edge_1d[a] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
-        }
-
-        let mut best_score = 0.0f32;
-        let mut best_c = 0usize;
-        let mut best_scores = [0.0f32; FOV_ANGLE_BINS];
-        for hw in [21usize, 22, 23, 24] {
-            let mut hw_scores = [0.0f32; FOV_ANGLE_BINS];
-            let mut local_best = 0.0f32;
-            let mut local_c = 0usize;
-            for c in 0..FOV_ANGLE_BINS {
-                let left = edge_1d[(c + FOV_ANGLE_BINS - hw) % FOV_ANGLE_BINS];
-                let right = edge_1d[(c + hw) % FOV_ANGLE_BINS];
-                // Require BOTH rays of the cone (left brightens CW, right darkens CW) so a
-                // single terrain/coastline boundary cannot trigger a false FOV detection.
-                let sc = if left > 6.0 && right < -6.0 {
-                    left.min(-right) + 0.35 * (left - right)
-                } else {
-                    0.0
-                };
-                hw_scores[c] = sc;
-                if sc > local_best {
-                    local_best = sc;
-                    local_c = c;
-                }
-            }
-            if local_best > best_score {
-                best_score = local_best;
-                best_c = local_c;
-                best_scores = hw_scores;
-            }
-        }
-        if best_score < 16.0 {
-            return None;
-        }
-
-        let prev = best_scores[(best_c + FOV_ANGLE_BINS - 1) % FOV_ANGLE_BINS];
-        let next = best_scores[(best_c + 1) % FOV_ANGLE_BINS];
-        let denom = prev - 2.0 * best_score + next;
-        let delta = if denom.abs() > 1e-6 {
-            (0.5 * (prev - next) / denom).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        };
-        let heading = (best_c as f32 + delta) * (std::f32::consts::TAU / FOV_ANGLE_BINS as f32);
-        Some(wrap_angle_rad(heading))
     }
 
     pub fn extract_minimap_and_mask(
@@ -1295,7 +1093,6 @@ impl TeyvatMinimapLocator {
         r_in: i32,
         r: i32,
         mode: String,
-        camera_heading_rad: Option<f32>,
         timings: LocateTimings,
         elapsed_ms: f64,
     ) -> LocateResult {
@@ -1309,7 +1106,6 @@ impl TeyvatMinimapLocator {
             scale_z1,
             scale_z0,
             angle_deg,
-            camera_heading_rad,
             inliers: nin,
             total_candidates: n_cand,
             reproj_err: -neg_err,
@@ -1731,7 +1527,6 @@ impl TeyvatMinimapLocator {
                         scale_z1: sc1,
                         scale_z0,
                         angle_deg: 0.0,
-                        camera_heading_rad: ex.camera_heading_rad,
                         inliers: (ncc1 * 100.0).round() as usize,
                         total_candidates: 100,
                         reproj_err: (1.0 - ncc1).max(0.0),
@@ -2094,7 +1889,6 @@ impl TeyvatMinimapLocator {
             ex.r_in,
             ex.r,
             ex.mode.clone(),
-            ex.camera_heading_rad,
             timings,
             (t4 - t0).as_secs_f64() * 1000.0,
         )))
@@ -2212,7 +2006,6 @@ impl TeyvatMinimapLocator {
             ex.r_in,
             ex.r,
             ex.mode.clone(),
-            ex.camera_heading_rad,
             timings,
             (t3 - t0).as_secs_f64() * 1000.0,
         )))
@@ -2342,7 +2135,6 @@ impl TeyvatMinimapLocator {
             scale_z1: best_sc,
             scale_z0,
             angle_deg: 0.0,
-            camera_heading_rad: ex.camera_heading_rad,
             inliers: (best_val * 100.0).round() as usize,
             total_candidates: 100,
             reproj_err: (1.0 - best_val).max(0.0),
@@ -2472,7 +2264,6 @@ impl TeyvatMinimapLocator {
                     last_z0: (res.x_z0, res.y_z0),
                     last_scale_z1: res.scale_z1,
                     last_crop_gray: ex.crop_gray.try_clone().ok(),
-                    last_camera_heading_rad: res.camera_heading_rad,
                     last_anchor_ts: Instant::now(),
                     odometry_streak: 0,
                     lost_frames: 0,
@@ -2483,8 +2274,6 @@ impl TeyvatMinimapLocator {
         }
 
         if let Some(sess) = session.as_mut() {
-            let smoothed_cam_heading =
-                smooth_tracker_heading(sess.last_camera_heading_rad, ex.camera_heading_rad);
             // Tier 1: Frame-to-frame visual odometry + fast local map snap
             if ex.has_cyan_arrow {
                 let odom = if let Some(ref prev_crop) = sess.last_crop_gray {
@@ -2525,11 +2314,9 @@ impl TeyvatMinimapLocator {
                     if let Some((mut res, _)) = snap {
                         res.timings.preprocess_ms += prep_ms;
                         res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        res.camera_heading_rad = smoothed_cam_heading;
                         sess.last_z0 = (res.x_z0, res.y_z0);
                         sess.last_scale_z1 = res.scale_z1;
                         sess.last_crop_gray = ex.crop_gray.try_clone().ok();
-                        sess.last_camera_heading_rad = smoothed_cam_heading;
                         sess.last_anchor_ts = Instant::now();
                         sess.odometry_streak = 0;
                         sess.lost_frames = 0;
@@ -2540,11 +2327,9 @@ impl TeyvatMinimapLocator {
                         if let Some(mut res) = self.locate_local_sift_on_crop(&ex, pred_z0, 140)? {
                             res.timings.preprocess_ms += prep_ms;
                             res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            res.camera_heading_rad = smoothed_cam_heading;
                             sess.last_z0 = (res.x_z0, res.y_z0);
                             sess.last_scale_z1 = res.scale_z1;
                             sess.last_crop_gray = ex.crop_gray.try_clone().ok();
-                            sess.last_camera_heading_rad = smoothed_cam_heading;
                             sess.last_anchor_ts = Instant::now();
                             sess.odometry_streak = 0;
                             sess.lost_frames = 0;
@@ -2555,7 +2340,6 @@ impl TeyvatMinimapLocator {
                     // Pure Odometry Fallback
                     sess.last_z0 = pred_z0;
                     sess.last_crop_gray = ex.crop_gray.try_clone().ok();
-                    sess.last_camera_heading_rad = smoothed_cam_heading;
                     sess.odometry_streak = sess.odometry_streak.saturating_add(1);
                     sess.lost_frames = 0;
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2567,7 +2351,6 @@ impl TeyvatMinimapLocator {
                         scale_z1: sess.last_scale_z1,
                         scale_z0,
                         angle_deg: 0.0,
-                        camera_heading_rad: smoothed_cam_heading,
                         inliers: (odom_score * 100.0).round() as usize,
                         total_candidates: 100,
                         reproj_err: (1.0 - odom_score).max(0.0),
@@ -2597,11 +2380,9 @@ impl TeyvatMinimapLocator {
                     )? {
                         res.timings.preprocess_ms += prep_ms;
                         res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        res.camera_heading_rad = smoothed_cam_heading;
                         sess.last_z0 = (res.x_z0, res.y_z0);
                         sess.last_scale_z1 = res.scale_z1;
                         sess.last_crop_gray = ex.crop_gray.try_clone().ok();
-                        sess.last_camera_heading_rad = smoothed_cam_heading;
                         sess.last_anchor_ts = Instant::now();
                         sess.odometry_streak = 0;
                         sess.lost_frames = 0;
@@ -2618,11 +2399,9 @@ impl TeyvatMinimapLocator {
             if let Some(mut res) = self.locate_global_extracted_inner(&ex, checks, allow_city)? {
                 res.timings.preprocess_ms += prep_ms;
                 res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                res.camera_heading_rad = smoothed_cam_heading;
                 sess.last_z0 = (res.x_z0, res.y_z0);
                 sess.last_scale_z1 = res.scale_z1;
                 sess.last_crop_gray = ex.crop_gray.try_clone().ok();
-                sess.last_camera_heading_rad = smoothed_cam_heading;
                 sess.last_anchor_ts = Instant::now();
                 sess.odometry_streak = 0;
                 sess.lost_frames = 0;
@@ -2633,11 +2412,9 @@ impl TeyvatMinimapLocator {
                 if let Some(mut res) = self.locate_local_sift_on_crop(&ex, sess.last_z0, 180)? {
                     res.timings.preprocess_ms += prep_ms;
                     res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    res.camera_heading_rad = smoothed_cam_heading;
                     sess.last_z0 = (res.x_z0, res.y_z0);
                     sess.last_scale_z1 = res.scale_z1;
                     sess.last_crop_gray = ex.crop_gray.try_clone().ok();
-                    sess.last_camera_heading_rad = smoothed_cam_heading;
                     sess.last_anchor_ts = Instant::now();
                     sess.odometry_streak = 0;
                     sess.lost_frames = 0;
@@ -2982,93 +2759,5 @@ mod tests {
 
         let cross_corr = highpass_masked_corr(&ramp, &textured, &mask, w, h);
         assert!(cross_corr.abs() < 0.25, "cross_corr={cross_corr}");
-    }
-
-    #[test]
-    fn angle_wrapping_and_tracker_smoothing() {
-        let d = shortest_angle_diff(179.0f32.to_radians(), (-179.0f32).to_radians()).to_degrees();
-        assert!((d - 2.0).abs() < 1e-3, "d={d}");
-
-        let sm_small = smooth_tracker_heading(Some(0.0), Some(1.2f32.to_radians())).unwrap();
-        assert!((sm_small.to_degrees() - 0.3).abs() < 1e-2);
-
-        let sm_turn = smooth_tracker_heading(Some(0.0), Some(45.0f32.to_radians())).unwrap();
-        assert!((sm_turn.to_degrees() - 45.0).abs() < 1e-2);
-    }
-
-    #[test]
-    fn camera_fov_cone_recovers_orientations_across_coastline() {
-        let side = 170i32;
-        let r = 85i32;
-        let build_coastline = |cone_deg: Option<f32>| -> (Mat, Mat) {
-            let mut bgr = Mat::new_rows_cols_with_default(
-                side,
-                side,
-                CV_8UC3,
-                Scalar::new(65.0, 55.0, 35.0, 0.0),
-            )
-            .unwrap();
-            let bytes = bgr.data_bytes_mut().unwrap();
-            let half_fov = 44.0f32.to_radians();
-            for y in 0..side {
-                for x in 0..side {
-                    let mut b = if x < 85 { 140.0f32 } else { 65.0f32 };
-                    let mut g = if x < 85 { 140.0f32 } else { 55.0f32 };
-                    let mut r_ch = if x < 85 { 140.0f32 } else { 35.0f32 };
-                    if let Some(deg) = cone_deg {
-                        let dx = (x - r) as f32;
-                        let dy = (y - r) as f32;
-                        let dist = dx.hypot(dy);
-                        if (14.0..=76.0).contains(&dist) {
-                            let ang = dx.atan2(-dy);
-                            let diff = shortest_angle_diff(deg.to_radians(), ang).abs();
-                            if diff <= half_fov {
-                                let a = 0.25f32 * (1.0 - 0.35 * (dist / 76.0));
-                                b = b * (1.0 - a) + 250.0 * a;
-                                g = g * (1.0 - a) + 245.0 * a;
-                                r_ch = r_ch * (1.0 - a) + 235.0 * a;
-                            }
-                        }
-                    }
-                    let idx = ((y * side + x) * 3) as usize;
-                    bytes[idx] = b.round().clamp(0.0, 255.0) as u8;
-                    bytes[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-                    bytes[idx + 2] = r_ch.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            let mut gray = Mat::default();
-            imgproc::cvt_color(
-                &bgr,
-                &mut gray,
-                imgproc::COLOR_BGR2GRAY,
-                0,
-                AlgorithmHint::ALGO_HINT_DEFAULT,
-            )
-            .unwrap();
-            let mut hsv = Mat::default();
-            imgproc::cvt_color(
-                &bgr,
-                &mut hsv,
-                imgproc::COLOR_BGR2HSV,
-                0,
-                AlgorithmHint::ALGO_HINT_DEFAULT,
-            )
-            .unwrap();
-            (gray, hsv)
-        };
-
-        let (no_cone_g, no_cone_h) = build_coastline(None);
-        assert!(
-            TeyvatMinimapLocator::estimate_camera_fov_heading(&no_cone_g, &no_cone_h, r).is_none(),
-            "coastline without FOV cone must be rejected"
-        );
-
-        for &deg in &[0.0f32, 85.0, 145.0, -15.0, -120.0] {
-            let (gray, hsv) = build_coastline(Some(deg));
-            let est = TeyvatMinimapLocator::estimate_camera_fov_heading(&gray, &hsv, r)
-                .unwrap_or_else(|| panic!("failed to detect FOV cone at {deg} deg"));
-            let err_deg = shortest_angle_diff(deg.to_radians(), est).abs().to_degrees();
-            assert!(err_deg < 4.0, "target={deg} est={} err={err_deg}", est.to_degrees());
-        }
     }
 }

@@ -1,4 +1,4 @@
-use crate::data::{elevation_label, Anchor, PointInfo};
+use crate::data::{elevation_label, underground_depth_label, Anchor, PointInfo};
 use crate::theme::{
     self, VectorIcon, ANEMO_ACCENT, BG_PANEL_HUD, BG_SURFACE, BG_SURFACE_ACTIVE, BG_SURFACE_HOVER,
     BG_VOID, BORDER_SUBTLE, GOLD_BRIGHT, GOLD_MUTED, GOLD_PRIMARY, STATUS_ERR_FG, STATUS_LIVE_BG,
@@ -27,6 +27,8 @@ pub struct MapOverlayState<'a> {
     pub total_markers: usize,
     pub show_markers: bool,
     pub show_underground: bool,
+    pub underground_depth: u8,
+    pub max_underground_depth: u8,
     pub show_anchors: bool,
     pub show_pinned_markers: bool,
     pub pinned_markers_count: usize,
@@ -46,6 +48,7 @@ pub enum OverlayAction {
     FitMap,
     ToggleMarkers,
     ToggleUnderground,
+    SetUndergroundDepth(u8),
     ToggleAnchors,
     TogglePinnedMarkers,
     FocusPlayer,
@@ -363,6 +366,62 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
         });
     track_response(&dock.response, pointer, &mut pointer_over_overlay);
 
+    if state.show_underground {
+        let max_d = state.max_underground_depth.clamp(1, 6);
+        let depth_hud = egui::Area::new(egui::Id::unique("genshin_underground_depth_hud"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_CENTER)
+            .fixed_pos(Pos2::new(canvas.right() - 70.0, canvas.center().y))
+            .constrain_to(canvas)
+            .show(&ctx, |ui| {
+                theme::genshin_hud_frame().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("Tầng")
+                                .size(11.0)
+                                .color(GOLD_PRIMARY),
+                        );
+                        ui.add_space(2.0);
+                        let mut options: Vec<(u8, String)> = Vec::with_capacity(max_d as usize + 1);
+                        options.push((0, "All".to_string()));
+                        for d in 1..=max_d {
+                            options.push((d, format!("B{d}")));
+                        }
+                        for (d, lbl) in options {
+                            let active = state.underground_depth == d;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(&lbl).size(11.5).color(if active {
+                                    BG_VOID
+                                } else {
+                                    TEXT_PRIMARY
+                                }),
+                            )
+                            .fill(if active { GOLD_PRIMARY } else { BG_SURFACE })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active { GOLD_BRIGHT } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(36.0, 24.0));
+                            let tooltip = if d == 0 {
+                                "Hiện tất cả tầng ngầm [0]".to_string()
+                            } else {
+                                format!("Chỉ hiện tầng ngầm B{d} [{d}]")
+                            };
+                            let resp = ui.add(btn).on_hover_text(tooltip);
+                            track_response(&resp, pointer, &mut pointer_over_overlay);
+                            push_action_if_clicked(
+                                &mut actions,
+                                resp.clicked(),
+                                OverlayAction::SetUndergroundDepth(d),
+                            );
+                        }
+                    });
+                });
+            });
+        track_response(&depth_hud.response, pointer, &mut pointer_over_overlay);
+    }
+
     let info_id = egui::Id::unique("genshin_map_info_hud");
     let prev_debug = ctx.data_mut(|d| {
         let prev = d.get_temp::<bool>(info_id.with("prev_debug"));
@@ -403,13 +462,13 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
                         ))
                         .color(TEXT_PRIMARY),
                     );
+                    let depth_badge = if state.show_underground {
+                        format!("Ngầm: {}", underground_depth_label(state.underground_depth))
+                    } else {
+                        "Mặt đất".to_string()
+                    };
                     ui.label(
-                        egui::RichText::new(if state.show_underground {
-                            "Ngầm + Mặt đất"
-                        } else {
-                            "Mặt đất"
-                        })
-                        .color(if state.show_underground {
+                        egui::RichText::new(depth_badge).color(if state.show_underground {
                             ANEMO_ACCENT
                         } else {
                             TEXT_SECONDARY
@@ -1269,6 +1328,8 @@ mod tests {
             total_markers: 80,
             show_markers: true,
             show_underground: false,
+            underground_depth: 1,
+            max_underground_depth: 6,
             show_anchors: true,
             show_pinned_markers: true,
             pinned_markers_count: 3,

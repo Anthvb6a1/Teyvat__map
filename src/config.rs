@@ -1,3 +1,4 @@
+use crate::route::{DEFAULT_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT, MIN_ROUTE_NODE_COUNT};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,7 @@ pub const API_BASE: &str = "https://sg-public-api-static.hoyolab.com/common/map_
 pub const API_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/info";
 pub const API_ANCHORS: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/map_anchor/list";
 pub const API_POINT_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/point/info";
+pub const API_POINT_GROUP: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v2/map/point_group";
 pub const TILE_BASE_FMT_PREFIX: &str = "https://act-webstatic.hoyoverse.com/map_manage/map/";
 pub const UNDERGROUND_MARKER_URL: &str =
     "https://webstatic.hoyoverse.com/upload/static-resource/2022/12/29/65eebf6b7a8b5f4a86302f4c0ac9deca_5775722703419134293.png";
@@ -48,12 +50,22 @@ fn default_bubble_size() -> f32 {
     DEFAULT_BUBBLE_SIZE
 }
 
+fn default_underground_depth() -> u8 {
+    1
+}
+
+fn default_route_node_count() -> usize {
+    DEFAULT_ROUTE_NODE_COUNT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "default_true")]
     pub show_markers: bool,
     #[serde(default)]
     pub show_underground: bool,
+    #[serde(default = "default_underground_depth")]
+    pub underground_depth: u8,
     #[serde(default = "default_true")]
     pub show_anchors: bool,
     #[serde(default = "default_true")]
@@ -86,6 +98,10 @@ pub struct UserSettings {
     pub show_pinned_markers: bool,
     #[serde(default)]
     pub pinned_marker_ids: Vec<i64>,
+    #[serde(default = "default_route_node_count")]
+    pub route_node_count: usize,
+    #[serde(default)]
+    pub route_label_ids: Vec<i64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -95,6 +111,7 @@ impl Default for UserSettings {
         Self {
             show_markers: true,
             show_underground: false,
+            underground_depth: 1,
             show_anchors: true,
             follow_player: true,
             auto_bubble: true,
@@ -111,6 +128,8 @@ impl Default for UserSettings {
             show_debug_hud: false,
             show_pinned_markers: true,
             pinned_marker_ids: Vec::new(),
+            route_node_count: DEFAULT_ROUTE_NODE_COUNT,
+            route_label_ids: Vec::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -126,6 +145,12 @@ impl UserSettings {
             self.bubble_size = DEFAULT_BUBBLE_SIZE;
         }
         self.bubble_size = self.bubble_size.clamp(140.0, 360.0);
+        if self.underground_depth > 6 {
+            self.underground_depth = 1;
+        }
+        self.route_node_count = self
+            .route_node_count
+            .clamp(MIN_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT);
         self
     }
 }
@@ -159,6 +184,14 @@ pub fn user_settings_path() -> PathBuf {
 
 pub fn point_images_cache_dir() -> PathBuf {
     cache_root().join("point_images")
+}
+
+pub fn point_group_cache_path() -> PathBuf {
+    cache_root().join("point_group_cache.json.gz")
+}
+
+pub fn underground_overlays_cache_dir() -> PathBuf {
+    cache_root().join("underground_overlays")
 }
 
 pub fn default_cache_index_dir() -> PathBuf {

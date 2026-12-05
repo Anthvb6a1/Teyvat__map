@@ -1,16 +1,19 @@
 # Project Status
 
-- **Updated:** 2026-12-05 20:20
-- **Branch / Focus:** `main` — Popup chi tiết marker (`point/info`) & tính năng ghim marker
+- **Updated:** 2026-12-05 22:15
+- **Branch / Focus:** `main` — Icon `.exe` sắc nét + System Tray icon khi chạy ngầm
 
 ## Vừa làm xong
-- Thêm tải & cache thông tin điểm từ HoYoLAB `v1/map/point/info` (`fetch_point_info`, `fetch_or_load_point_image`, hỗ trợ giải mã cả `.gif` qua feature `gif` của `image`) trong [src/data.rs](file:///d:/Teyvat__map/src/data.rs), [src/config.rs](file:///d:/Teyvat__map/src/config.rs), [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml).
-- Thêm hộp thoại chi tiết khi click marker trên bản đồ (`draw_marker_detail_popup`) & lightbox phóng to ảnh (`draw_point_image_lightbox`) trong [src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs): tự ẩn vùng ảnh nếu `img` rỗng, hiển thị tag độ cao/khu vực/tầng ngầm, nội dung, thời gian cập nhật, nút mở link API và nút `Ghim` / `Đã ghim`.
-- Thêm tính năng ghim marker (`pinned_marker_ids`, `show_pinned_markers` lưu trong `user_settings.json`): marker đã ghim hiển thị mờ (alpha 95/255) trên cả bản đồ chính [src/app.rs](file:///d:/Teyvat__map/src/app.rs) lẫn bong bóng [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), kèm tùy chọn bật/tắt marker đã ghim trong sidebar [src/ui_sidebar.rs](file:///d:/Teyvat__map/src/ui_sidebar.rs), thanh HUD phải [src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs) và phím tắt `P`.
+- Xử lý ảnh Paimon được tải lên (khử nhiễu JPEG bằng `bilateralFilter`, upscale 2× `INTER_LANCZOS4`, làm nét Unsharp Mask, tách nền trong suốt bằng `FLOODFILL_FIXED_RANGE` và làm nét riêng cho các cỡ nhỏ) tạo ra [icons/app_icon.ico](file:///d:/Teyvat__map/icons/app_icon.ico) (7 kích thước: `16`–`256` px) và [icons/app_icon.png](file:///d:/Teyvat__map/icons/app_icon.png).
+- Nhúng icon vào `target\release\teyvat_map.exe` qua [app.rc](file:///d:/Teyvat__map/app.rc) + [build.rs](file:///d:/Teyvat__map/build.rs) (`llvm-rc`) và gắn icon cho cửa sổ chính trong [src/main.rs](file:///d:/Teyvat__map/src/main.rs).
+- Thêm module [src/tray.rs](file:///d:/Teyvat__map/src/tray.rs) dùng `Shell_NotifyIconW` (feature `Win32_UI_Shell` trong [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml)) và tích hợp vào [src/app.rs](file:///d:/Teyvat__map/src/app.rs):
+  - Hiển thị icon ở khay hệ thống (Show hidden icons) khi ứng dụng chạy, kể cả lúc thu về bong bóng/chạy ngầm.
+  - Click trái/double-click: bật hoặc khôi phục cửa sổ bản đồ; chuột phải: menu `Mở bản đồ (Ctrl+M)`, `Thu về bong bóng (Esc)`, `Thoát Teyvat Map`.
+- Kiểm thử: `cargo test --release` đạt **39/39 passed**, `cargo build --release` thành công, xác nhận `teyvat_map.exe` có icon nhúng.
 
 ## Đang dở / Vấn đề cần lưu ý
-- Chưa test tương tác GUI trực tiếp với cửa sổ game thật sau đại tu giao diện & thêm popup marker.
+- Chưa test tương tác GUI trực tiếp với cửa sổ game thật (điều hướng route trên map chính + bong bóng nổi + thao tác trực tiếp trên tray icon).
 - Còn 6 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`.
 
 ## Bước tiếp theo
-- Mở `target\release\teyvat_map.exe` kiểm tra thực tế click marker (có ảnh / `.gif` / không ảnh), ghim mờ, nút bật/tắt điểm đã ghim, và chế độ bong bóng cùng game.
+- Mở `target\release\teyvat_map.exe`, kiểm tra icon ngoài Desktop/Explorer, thu về bong bóng để kiểm tra icon trong vùng Show hidden icons, và test route + Live tracker cùng game.

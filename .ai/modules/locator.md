@@ -11,7 +11,7 @@
   2. **Local Multi-Scale Masked Template (`locate_local_template_on_crop`):** Cắt patch từ `map_z1_gray.npy` (`memmap2`), đối chiếu các mốc zoom (`0.278..0.833`) để khóa tọa độ tuyệt đối và khử drift; dự phòng `locate_local_sift_on_crop`.
   3. **Global SIFT + FLANN & City Template (`locate_global_extracted`):** Pass 1 (`1.0×`) + Pass 2 (`0.45×`, `_city`, scale `0.20..=2.50`; khi inliers `6–7` xác thực `verify_template_score >= 0.55`) → Pass 3 (`locate_global_city_template`, stage `"global_city_template"`): quét `2×` high-pass đa luồng trên `anchor_patches_2x` (cần `has_cyan_arrow`) rồi tinh chỉnh `1×` multi-scale + `highpass_masked_corr` (cooldown `1.0s` khi miss trong `track_frame`).
 - **Đồng bộ anchors:** `TeyvatMinimapLocator::load` nạp sẵn từ `anchors_cache.json.gz` với `DEFAULT_MAP_ORIGIN`, và `TeyvatMapApp::sync_locator_anchors` cập nhật lại khi có `MapMeta` + `StartupEvent::Anchors`.
-- **Phát hiện mở map/menu & góc nhìn camera:** Cờ `has_cyan_arrow` trong `ExtractedMinimap` (tâm cyan tách khỏi bờ biển qua `find_cyan_arrow_centroid`) tránh ghi đè `last_crop_gray` bằng ảnh menu và bỏ qua Pass 3 ngay; `estimate_camera_fov_heading` (signed radial-edge 180 bins với điều kiện 2 biên trái/phải) trích xuất `camera_heading_rad` và làm mượt qua `smooth_tracker_heading`.
+- **Phát hiện mở map/menu:** Cờ `has_cyan_arrow` trong `ExtractedMinimap` (tâm cyan tách khỏi bờ biển qua `find_cyan_arrow_centroid`) tránh ghi đè `last_crop_gray` bằng ảnh menu và bỏ qua Pass 3 ngay.
 
 ## Đã làm & Lưu ý / TODO
 - **Thứ tự drop bắt buộc:** Trong `TeyvatMinimapLocator`, trường `flann: flann::Index` phải khai báo **trước** `descriptors: Mat` để drop đúng thứ tự.

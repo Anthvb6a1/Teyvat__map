@@ -1,6 +1,7 @@
 use crate::config::{
-    anchors_cache_path, point_images_cache_dir, tile_cache_dir, underground_marker_path,
-    API_ANCHORS, API_INFO, API_POINT_INFO, CACHE_TTL_SECS, FALLBACK_MAX_Z, FALLBACK_MIN_Z,
+    anchors_cache_path, point_group_cache_path, point_images_cache_dir, tile_cache_dir,
+    underground_marker_path, underground_overlays_cache_dir, API_ANCHORS, API_INFO,
+    API_POINT_GROUP, API_POINT_INFO, CACHE_TTL_SECS, FALLBACK_MAX_Z, FALLBACK_MIN_Z,
     FALLBACK_TOTAL, FALLBACK_VERSION, MAP_ID, REFERER, TILE_BASE_FMT_PREFIX, TILE_FORMAT,
     UNDERGROUND_MARKER_URL, USER_AGENT,
 };
@@ -55,7 +56,62 @@ pub struct Marker {
     pub area_id: i64,
     pub underground: bool,
     pub floor_id: Option<String>,
+    pub floor_id_num: Option<i64>,
     pub elevation: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndergroundFloor {
+    pub floor_id: i64,
+    pub group_id: i64,
+    pub depth: u8,
+    pub floor_name: String,
+    pub floor_name_short: String,
+    pub overlay_url: String,
+    pub l_x: f64,
+    pub l_y: f64,
+    pub r_x: f64,
+    pub r_y: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UndergroundData {
+    pub floors: Vec<UndergroundFloor>,
+    pub floor_depth_by_id: HashMap<i64, u8>,
+    pub floor_name_by_id: HashMap<i64, String>,
+    pub max_depth: u8,
+}
+
+pub fn underground_depth_label(depth: u8) -> String {
+    if depth == 0 {
+        "Tất cả".to_string()
+    } else {
+        format!("B{depth}")
+    }
+}
+
+pub fn marker_matches_underground_filter(
+    marker: &Marker,
+    show_underground: bool,
+    underground_depth: u8,
+    floor_depth_by_id: &HashMap<i64, u8>,
+) -> bool {
+    if !show_underground {
+        return !marker.underground;
+    }
+    if !marker.underground {
+        return false;
+    }
+    if underground_depth == 0 {
+        return true;
+    }
+    match marker
+        .floor_id_num
+        .and_then(|fid| floor_depth_by_id.get(&fid).copied())
+    {
+        Some(depth) => depth == underground_depth,
+        None => underground_depth == 1,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -524,6 +580,146 @@ pub fn fetch_anchors(force: bool) -> Vec<Anchor> {
     Vec::new()
 }
 
+pub fn parse_underground_data(list: &[Value]) -> UndergroundData {
+    let mut data = UndergroundData::default();
+    for group in list {
+        let group_id = group.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let Some(floors) = group.get("floors").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for (idx, fl) in floors.iter().enumerate() {
+            let Some(floor_id) = fl.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let depth = (idx + 1).min(255) as u8;
+            data.max_depth = data.max_depth.max(depth);
+            data.floor_depth_by_id.insert(floor_id, depth);
+
+            let floor_name = fl
+                .get("floor_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !floor_name.is_empty() {
+                data.floor_name_by_id.insert(floor_id, floor_name.clone());
+            }
+
+            let floor_name_short = fl
+                .get("floor_name_short")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            let Some(overlay) = fl.get("overlay").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let url = overlay
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if url.is_empty() {
+                continue;
+            }
+            let (Some(l_x), Some(l_y), Some(r_x), Some(r_y)) = (
+                overlay.get("l_x").and_then(|v| v.as_f64()),
+                overlay.get("l_y").and_then(|v| v.as_f64()),
+                overlay.get("r_x").and_then(|v| v.as_f64()),
+                overlay.get("r_y").and_then(|v| v.as_f64()),
+            ) else {
+                continue;
+            };
+            if r_x <= l_x || r_y <= l_y {
+                continue;
+            }
+
+            data.floors.push(UndergroundFloor {
+                floor_id,
+                group_id,
+                depth,
+                floor_name,
+                floor_name_short,
+                overlay_url: url.to_string(),
+                l_x,
+                l_y,
+                r_x,
+                r_y,
+            });
+        }
+    }
+    data
+}
+
+pub fn fetch_underground_data(force: bool) -> UndergroundData {
+    let cache_path = point_group_cache_path();
+    if !force && cache_path.is_file() {
+        if let Ok(meta) = std::fs::metadata(&cache_path) {
+            if let Ok(modified) = meta.modified() {
+                let age = SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or(Duration::from_secs(CACHE_TTL_SECS + 1));
+                if age.as_secs() < CACHE_TTL_SECS {
+                    if let Ok(f) = File::open(&cache_path) {
+                        let mut dec = GzDecoder::new(f);
+                        let mut s = String::new();
+                        if dec.read_to_string(&mut s).is_ok() {
+                            if let Ok(ug) = serde_json::from_str::<UndergroundData>(&s) {
+                                return ug;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let client = build_http_client();
+    let resp = client
+        .get(API_POINT_GROUP)
+        .query(&[
+            ("map_id", MAP_ID.to_string()),
+            ("app_sn", "ys_obc".to_string()),
+            ("lang", "vi-vn".to_string()),
+        ])
+        .send();
+
+    if let Ok(r) = resp {
+        if let Ok(v) = r.json::<Value>() {
+            if v.get("retcode").and_then(|c| c.as_i64()) == Some(0) {
+                if let Some(list) = v.get("data").and_then(|d| d.get("list")).and_then(|l| l.as_array()) {
+                    let ug = parse_underground_data(list);
+                    if let Some(parent) = cache_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(f) = File::create(&cache_path) {
+                        let mut enc = GzEncoder::new(f, Compression::default());
+                        if let Ok(json) = serde_json::to_string(&ug) {
+                            let _ = enc.write_all(json.as_bytes());
+                        }
+                    }
+                    return ug;
+                }
+            }
+        }
+    }
+
+    if cache_path.is_file() {
+        if let Ok(f) = File::open(&cache_path) {
+            let mut dec = GzDecoder::new(f);
+            let mut s = String::new();
+            if dec.read_to_string(&mut s).is_ok() {
+                if let Ok(ug) = serde_json::from_str::<UndergroundData>(&s) {
+                    return ug;
+                }
+            }
+        }
+    }
+
+    UndergroundData::default()
+}
+
 pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, LabelInfo>), String> {
     let spot_path = base_dir.join("spot_kinds.json");
     let raw_bytes =
@@ -611,14 +807,19 @@ pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, Lab
             let id = pt.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let area_id = pt.get("area_id").and_then(|v| v.as_i64()).unwrap_or(0);
             let point_group = pt.get("point_group").filter(|v| !v.is_null());
-            let floor_id = point_group
+            let floor_id_num = point_group
                 .and_then(|pg| pg.get("floor_id"))
                 .and_then(|f| {
-                    if let Some(s) = f.as_str() {
-                        Some(s.to_string())
-                    } else {
-                        f.as_i64().map(|n| n.to_string())
-                    }
+                    f.as_i64()
+                        .or_else(|| f.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                });
+            let floor_id = floor_id_num
+                .map(|n| n.to_string())
+                .or_else(|| {
+                    point_group
+                        .and_then(|pg| pg.get("floor_id"))
+                        .and_then(|f| f.as_str())
+                        .map(|s| s.to_string())
                 });
 
             let ext_attrs = pt.get("ext_attrs_map").and_then(|v| v.as_object());
@@ -647,6 +848,7 @@ pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, Lab
                 area_id,
                 underground,
                 floor_id,
+                floor_id_num,
                 elevation,
             });
         }
@@ -712,6 +914,19 @@ fn write_atomic(path: &Path, data: &[u8]) {
     }
 }
 
+fn fnv1a_64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn underground_overlay_cache_path(floor_id: i64, url: &str) -> PathBuf {
+    underground_overlays_cache_dir().join(format!("{floor_id}_{:016x}.png", fnv1a_64(url)))
+}
+
 #[derive(Debug)]
 pub enum AssetJob {
     Tile {
@@ -724,6 +939,10 @@ pub enum AssetJob {
         label_id: i64,
         url: String,
         save_path: PathBuf,
+    },
+    UndergroundOverlay {
+        floor_id: i64,
+        url: String,
     },
 }
 
@@ -739,6 +958,10 @@ pub enum AssetResult {
         save_path: PathBuf,
         image: Option<ColorImage>,
     },
+    UndergroundOverlay {
+        floor_id: i64,
+        image: Option<ColorImage>,
+    },
 }
 
 pub struct AssetWorkerPool {
@@ -748,6 +971,8 @@ pub struct AssetWorkerPool {
     pub failed_tiles: HashSet<(i32, i32, i32)>,
     pub pending_icons: HashSet<i64>,
     pub failed_icons: HashSet<i64>,
+    pub pending_overlays: HashSet<i64>,
+    pub failed_overlays: HashSet<i64>,
 }
 
 impl AssetWorkerPool {
@@ -818,6 +1043,30 @@ impl AssetWorkerPool {
                             });
                             ctx_clone.request_repaint();
                         }
+                        AssetJob::UndergroundOverlay { floor_id, url } => {
+                            let cache_p = underground_overlay_cache_path(floor_id, &url);
+                            let mut image = if cache_p.is_file() {
+                                load_color_image_from_path(&cache_p)
+                            } else {
+                                None
+                            };
+                            if image.is_none() && !url.is_empty() {
+                                if let Ok(r) = client.get(&url).send() {
+                                    if r.status().is_success() {
+                                        if let Ok(bytes) = r.bytes() {
+                                            if bytes.len() > 100 {
+                                                if let Some(decoded) = decode_rgba_bytes(&bytes) {
+                                                    write_atomic(&cache_p, &bytes);
+                                                    image = Some(decoded);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx_out.send(AssetResult::UndergroundOverlay { floor_id, image });
+                            ctx_clone.request_repaint();
+                        }
                     }
                 }
             });
@@ -830,6 +1079,8 @@ impl AssetWorkerPool {
             failed_tiles: HashSet::new(),
             pending_icons: HashSet::new(),
             failed_icons: HashSet::new(),
+            pending_overlays: HashSet::new(),
+            failed_overlays: HashSet::new(),
         }
     }
 
@@ -853,6 +1104,17 @@ impl AssetWorkerPool {
             label_id,
             url,
             save_path,
+        });
+    }
+
+    pub fn request_underground_overlay(&mut self, floor_id: i64, url: &str) {
+        if self.pending_overlays.contains(&floor_id) || self.failed_overlays.contains(&floor_id) {
+            return;
+        }
+        self.pending_overlays.insert(floor_id);
+        let _ = self.job_tx.send(AssetJob::UndergroundOverlay {
+            floor_id,
+            url: url.to_string(),
         });
     }
 }
@@ -938,5 +1200,94 @@ mod tests {
             sanitize_point_content("<p>Dòng 1<br/>Dòng 2</p><p><b>Dòng 3</b></p>"),
             "Dòng 1\nDòng 2\nDòng 3"
         );
+    }
+
+    #[test]
+    fn underground_data_parses_depths_and_filters_markers() {
+        let raw: Vec<Value> = serde_json::from_str(
+            r#"[
+                {
+                    "id": 248,
+                    "floors": [
+                        {
+                            "id": 372,
+                            "floor_name": "Ga Tàu Bỏ Hoang_B1",
+                            "floor_name_short": "",
+                            "overlay": {
+                                "url": "https://example.com/b1.png",
+                                "l_x": -3944.5, "l_y": -7382.0,
+                                "r_x": -3195.5, "r_y": -6774.0
+                            }
+                        },
+                        {
+                            "id": 373,
+                            "floor_name": "Ga Tàu Bỏ Hoang_B2",
+                            "floor_name_short": "B2",
+                            "overlay": {
+                                "url": "https://example.com/b2.png",
+                                "l_x": -3722.0, "l_y": -7240.0,
+                                "r_x": -3324.0, "r_y": -6858.0
+                            }
+                        }
+                    ]
+                }
+            ]"#,
+        )
+        .unwrap();
+        let ug = parse_underground_data(&raw);
+        assert_eq!(ug.max_depth, 2);
+        assert_eq!(ug.floors.len(), 2);
+        assert_eq!(ug.floor_depth_by_id.get(&372), Some(&1));
+        assert_eq!(ug.floor_depth_by_id.get(&373), Some(&2));
+        assert_eq!(
+            ug.floor_name_by_id.get(&373).map(String::as_str),
+            Some("Ga Tàu Bỏ Hoang_B2")
+        );
+
+        let surface = Marker {
+            id: 1,
+            label_id: 1,
+            x: 0.0,
+            y: 0.0,
+            area_id: 1,
+            underground: false,
+            floor_id: None,
+            floor_id_num: None,
+            elevation: None,
+        };
+        let b1 = Marker {
+            id: 2,
+            underground: true,
+            floor_id: Some("372".into()),
+            floor_id_num: Some(372),
+            ..surface.clone()
+        };
+        let b2 = Marker {
+            id: 3,
+            underground: true,
+            floor_id: Some("373".into()),
+            floor_id_num: Some(373),
+            ..surface.clone()
+        };
+
+        // Underground OFF: only surface
+        assert!(marker_matches_underground_filter(&surface, false, 1, &ug.floor_depth_by_id));
+        assert!(!marker_matches_underground_filter(&b1, false, 1, &ug.floor_depth_by_id));
+        assert!(!marker_matches_underground_filter(&b2, false, 1, &ug.floor_depth_by_id));
+
+        // Underground ON, depth 1: only b1 (surface hidden)
+        assert!(!marker_matches_underground_filter(&surface, true, 1, &ug.floor_depth_by_id));
+        assert!(marker_matches_underground_filter(&b1, true, 1, &ug.floor_depth_by_id));
+        assert!(!marker_matches_underground_filter(&b2, true, 1, &ug.floor_depth_by_id));
+
+        // Underground ON, depth 2: only b2 (surface hidden)
+        assert!(!marker_matches_underground_filter(&surface, true, 2, &ug.floor_depth_by_id));
+        assert!(!marker_matches_underground_filter(&b1, true, 2, &ug.floor_depth_by_id));
+        assert!(marker_matches_underground_filter(&b2, true, 2, &ug.floor_depth_by_id));
+
+        // Underground ON, depth 0 (All): b1 + b2 (surface hidden)
+        assert!(!marker_matches_underground_filter(&surface, true, 0, &ug.floor_depth_by_id));
+        assert!(marker_matches_underground_filter(&b1, true, 0, &ug.floor_depth_by_id));
+        assert!(marker_matches_underground_filter(&b2, true, 0, &ug.floor_depth_by_id));
     }
 }

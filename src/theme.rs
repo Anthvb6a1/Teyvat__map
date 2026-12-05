@@ -395,6 +395,7 @@ pub enum VectorIcon {
     Image,
     PinnedFilter,
     ExternalLink,
+    Route,
 }
 
 pub fn draw_vector_icon(
@@ -650,6 +651,18 @@ pub fn draw_vector_icon(
             painter.line_segment([tip, tip + Vec2::new(-r * 0.44, 0.0)], stroke);
             painter.line_segment([tip, tip + Vec2::new(0.0, r * 0.44)], stroke);
         }
+        VectorIcon::Route => {
+            let p0 = center + Vec2::new(-r * 0.65, r * 0.55);
+            let p1 = center + Vec2::new(-r * 0.15, -r * 0.35);
+            let p2 = center + Vec2::new(r * 0.25, r * 0.20);
+            let p3 = center + Vec2::new(r * 0.68, -r * 0.55);
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
+            painter.circle_filled(p0, r * 0.22, color);
+            painter.circle_filled(p3, r * 0.24, color);
+            painter.circle_stroke(p1, r * 0.15, thin);
+        }
     }
 }
 
@@ -737,6 +750,7 @@ mod tests {
             VectorIcon::Image,
             VectorIcon::PinnedFilter,
             VectorIcon::ExternalLink,
+            VectorIcon::Route,
         ];
 
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {

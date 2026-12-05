@@ -1,9 +1,10 @@
 use crate::config::{MAX_SCAN_HZ, MIN_SCAN_HZ};
+use crate::route::{MAX_ROUTE_NODE_COUNT, MIN_ROUTE_NODE_COUNT};
 use crate::theme::{
     self, VectorIcon, ANEMO_ACCENT, BG_PANEL, BG_SURFACE, BG_SURFACE_ACTIVE, BG_SURFACE_HOVER,
     BG_VOID, BORDER_SUBTLE, GOLD_BRIGHT, GOLD_MUTED, GOLD_PRIMARY, STATUS_ERR_BG, STATUS_ERR_FG,
     STATUS_INFO_BG, STATUS_INFO_FG, STATUS_LIVE_BG, STATUS_LIVE_FG, STATUS_WARN_BG, STATUS_WARN_FG,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use eframe::egui::{
     self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2,
@@ -13,7 +14,18 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
     Markers,
+    Route,
     Locator,
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarRouteSummary {
+    pub completed: usize,
+    pub total: usize,
+    pub next_order: Option<usize>,
+    pub next_label_name: String,
+    pub dist_to_next: Option<f64>,
+    pub remaining_dist: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +64,17 @@ pub struct SidebarAreaItem {
 pub struct SidebarState<'a> {
     pub active_tab: &'a mut SidebarTab,
     pub filter_search: &'a mut String,
+    pub route_search: &'a mut String,
     pub collapsed_groups: &'a mut HashSet<String>,
+    pub route_collapsed_groups: &'a mut HashSet<String>,
+    pub route_only_visible_on_map: &'a mut bool,
     pub regions_expanded: &'a mut bool,
     pub badge_state: LocatorBadgeState,
     pub locator_ready: bool,
     pub is_live: bool,
     pub follow_player: bool,
     pub has_player: bool,
+    pub show_markers: bool,
     pub single_locate_busy: bool,
     pub auto_bubble_enabled: bool,
     pub scan_hz: f32,
@@ -72,6 +88,12 @@ pub struct SidebarState<'a> {
     pub visible_area_ids: &'a HashSet<i64>,
     pub filter_groups: &'a [SidebarFilterGroup],
     pub visible_label_ids: &'a HashSet<i64>,
+    pub route_node_count: usize,
+    pub route_label_ids: &'a HashSet<i64>,
+    pub route_eligible_by_label: &'a HashMap<i64, usize>,
+    pub route_eligible_total: usize,
+    pub active_route: Option<SidebarRouteSummary>,
+    pub route_notice: Option<&'a str>,
     pub sidebar_icon_textures: &'a HashMap<i64, TextureHandle>,
 }
 
@@ -96,6 +118,15 @@ pub enum SidebarAction {
     ToggleGroupLabels(String),
     TogglePinnedMarkers,
     SearchChanged,
+    SetRouteNodeCount(usize),
+    ToggleRouteLabel(i64),
+    ToggleRouteGroupLabels(String),
+    SyncRouteLabelsFromVisible,
+    ClearRouteLabels,
+    BuildRoute,
+    ClearRoute,
+    FocusNextRouteNode,
+    PinNextRouteNode,
 }
 
 pub fn draw_genshin_sidebar(ui: &mut egui::Ui, state: &mut SidebarState<'_>) -> Vec<SidebarAction> {
@@ -116,12 +147,13 @@ pub fn draw_genshin_sidebar(ui: &mut egui::Ui, state: &mut SidebarState<'_>) -> 
             theme::draw_ornate_divider(ui);
             draw_tabs(ui, state, &mut actions);
 
-            if *state.active_tab == SidebarTab::Markers && state.is_live {
+            if *state.active_tab != SidebarTab::Locator && state.is_live {
                 draw_live_strip(ui, state, &mut actions);
             }
 
             match *state.active_tab {
                 SidebarTab::Markers => draw_markers_tab(ui, state, &mut actions),
+                SidebarTab::Route => draw_route_tab(ui, state, &mut actions),
                 SidebarTab::Locator => draw_locator_tab(ui, state, &mut actions),
             }
         });
@@ -216,14 +248,27 @@ fn icon_button(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Resp
 
 fn draw_tabs(ui: &mut egui::Ui, state: &mut SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let width = ((ui.available_width() - 12.0) / 3.0).max(60.0);
+        let has_route = state.active_route.is_some();
         draw_tab_button(
             ui,
             width,
             SidebarTab::Markers,
             *state.active_tab == SidebarTab::Markers,
             VectorIcon::Pin,
-            "Điểm Đánh Dấu",
+            "Đánh Dấu",
+            false,
+            state.active_tab,
+        );
+        draw_tab_button(
+            ui,
+            width,
+            SidebarTab::Route,
+            *state.active_tab == SidebarTab::Route,
+            VectorIcon::Route,
+            "Điều Hướng",
+            has_route,
             state.active_tab,
         );
         draw_tab_button(
@@ -232,7 +277,8 @@ fn draw_tabs(ui: &mut egui::Ui, state: &mut SidebarState<'_>, actions: &mut Vec<
             SidebarTab::Locator,
             *state.active_tab == SidebarTab::Locator,
             VectorIcon::Compass,
-            "La Bàn Định Vị",
+            "La Bàn",
+            false,
             state.active_tab,
         );
     });
@@ -241,6 +287,7 @@ fn draw_tabs(ui: &mut egui::Ui, state: &mut SidebarState<'_>, actions: &mut Vec<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tab_button(
     ui: &mut egui::Ui,
     width: f32,
@@ -248,9 +295,10 @@ fn draw_tab_button(
     active: bool,
     icon: VectorIcon,
     label: &str,
+    show_active_dot: bool,
     active_tab: &mut SidebarTab,
 ) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let hovered = response.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -269,15 +317,22 @@ fn draw_tab_button(
         StrokeKind::Inside,
     );
     let color = if active { GOLD_BRIGHT } else { TEXT_SECONDARY };
-    let icon_pos = Pos2::new(rect.left() + 17.0, rect.center().y);
-    theme::draw_vector_icon(ui.painter(), icon_pos, theme::ICON_SM, icon, color);
+    let icon_pos = Pos2::new(rect.left() + 14.0, rect.center().y);
+    theme::draw_vector_icon(ui.painter(), icon_pos, 13.0, icon, color);
     ui.painter().text(
-        Pos2::new(rect.left() + 30.0, rect.center().y),
+        Pos2::new(rect.left() + 25.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional(11.0),
         color,
     );
+    if show_active_dot {
+        ui.painter().circle_filled(
+            Pos2::new(rect.right() - 7.0, rect.top() + 7.0),
+            3.2,
+            ANEMO_ACCENT,
+        );
+    }
     if active {
         ui.painter().rect_filled(
             Rect::from_min_size(
@@ -765,6 +820,644 @@ fn draw_label_card(
     ));
 }
 
+fn draw_route_tab(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    ui.add_space(6.0);
+
+    // 1. Active Route Status Card
+    if let Some(summary) = state.active_route.clone() {
+        let ratio = if summary.total > 0 {
+            (summary.completed as f32 / summary.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(24, 42, 46))
+            .stroke(Stroke::new(1.2, ANEMO_ACCENT))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Route Đang Hoạt Động")
+                            .size(12.5)
+                            .strong()
+                            .color(ANEMO_ACCENT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(BG_VOID)
+                            .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} / {}",
+                                        summary.completed, summary.total
+                                    ))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(GOLD_BRIGHT),
+                                );
+                            });
+                    });
+                });
+
+                ui.add_space(4.0);
+                // Progress bar
+                let bar_w = ui.available_width();
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_rect, CornerRadius::same(3), BG_VOID);
+                if ratio > 0.0 {
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new((bar_rect.width() * ratio).max(4.0), bar_rect.height()),
+                    );
+                    ui.painter()
+                        .rect_filled(fill_rect, CornerRadius::same(3), ANEMO_ACCENT);
+                }
+
+                ui.add_space(5.0);
+                if let Some(order) = summary.next_order {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Kế tiếp #{order}: {}",
+                            truncate_chars(&summary.next_label_name, 26)
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                    );
+                    let dist_text = match summary.dist_to_next {
+                        Some(d) => format!(
+                            "Cách nhân vật: {:.0} · Quãng còn lại: {:.0}",
+                            d, summary.remaining_dist
+                        ),
+                        None => format!("Quãng đường còn lại: {:.0}", summary.remaining_dist),
+                    };
+                    ui.label(
+                        egui::RichText::new(dist_text)
+                            .size(10.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let w_third = ((ui.available_width() - 10.0) / 3.0).max(60.0);
+                    if action_button(
+                        ui,
+                        "Tới điểm",
+                        false,
+                        false,
+                        Vec2::new(w_third, 26.0),
+                        summary.next_order.is_some(),
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::FocusNextRouteNode);
+                    }
+                    if action_button(
+                        ui,
+                        "Đã nhặt (Ctrl+G)",
+                        true,
+                        false,
+                        Vec2::new(w_third, 26.0),
+                        summary.next_order.is_some(),
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::PinNextRouteNode);
+                    }
+                    if action_button(
+                        ui,
+                        "Hủy route",
+                        false,
+                        false,
+                        Vec2::new(w_third, 26.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::ClearRoute);
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    if let Some(notice) = state.route_notice {
+        egui::Frame::NONE
+            .fill(STATUS_INFO_BG)
+            .stroke(Stroke::new(1.0, STATUS_INFO_FG.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(notice)
+                        .size(11.0)
+                        .color(STATUS_INFO_FG),
+                );
+            });
+        ui.add_space(6.0);
+    }
+
+    // 2. Settings & Launch Card
+    egui::Frame::NONE
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Số vật phẩm muốn nhặt")
+                        .size(12.0)
+                        .strong()
+                        .color(GOLD_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut count_val = state.route_node_count;
+                    if action_button(
+                        ui,
+                        "+",
+                        false,
+                        false,
+                        Vec2::new(26.0, 24.0),
+                        count_val < MAX_ROUTE_NODE_COUNT,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::SetRouteNodeCount(
+                            (count_val + 1).min(MAX_ROUTE_NODE_COUNT),
+                        ));
+                    }
+                    let drag = ui.add(
+                        egui::DragValue::new(&mut count_val)
+                            .range(MIN_ROUTE_NODE_COUNT..=MAX_ROUTE_NODE_COUNT)
+                            .speed(0.4)
+                            .suffix(" node"),
+                    );
+                    if drag.changed() {
+                        actions.push(SidebarAction::SetRouteNodeCount(
+                            count_val.clamp(MIN_ROUTE_NODE_COUNT, MAX_ROUTE_NODE_COUNT),
+                        ));
+                    }
+                    if action_button(
+                        ui,
+                        "−",
+                        false,
+                        false,
+                        Vec2::new(26.0, 24.0),
+                        count_val > MIN_ROUTE_NODE_COUNT,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::SetRouteNodeCount(
+                            count_val.saturating_sub(1).max(MIN_ROUTE_NODE_COUNT),
+                        ));
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let preset_w = ((ui.available_width() - 20.0) / 5.0).max(40.0);
+                for preset in [5usize, 10, 15, 25, 50] {
+                    let selected = state.route_node_count == preset;
+                    if action_button(
+                        ui,
+                        &preset.to_string(),
+                        selected,
+                        false,
+                        Vec2::new(preset_w, 22.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::SetRouteNodeCount(preset));
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} loại đã chọn  ·  {} điểm hợp lệ trên map",
+                    state.route_label_ids.len(),
+                    state.route_eligible_total
+                ))
+                .size(11.0)
+                .color(if state.route_eligible_total > 0 {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                }),
+            );
+
+            if !state.has_player {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(STATUS_WARN_BG)
+                    .stroke(Stroke::new(1.0, STATUS_WARN_FG.gamma_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Chưa có vị trí nhân vật — hãy định vị hoặc bật Live trước.",
+                            )
+                            .size(10.5)
+                            .color(STATUS_WARN_FG),
+                        );
+                    });
+            } else if !state.show_markers {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Đang tắt hiển thị marker trên bản đồ.")
+                        .size(10.5)
+                        .color(STATUS_WARN_FG),
+                );
+            }
+
+            ui.add_space(7.0);
+            let can_build = state.has_player && state.route_eligible_total > 0;
+            let cta_label = if state.active_route.is_some() {
+                "Khởi Tạo Lại Route Ngắn Nhất"
+            } else {
+                "Tạo Route Ngắn Nhất"
+            };
+            if action_button(
+                ui,
+                cta_label,
+                false,
+                true,
+                Vec2::new(ui.available_width(), 34.0),
+                can_build,
+            )
+            .clicked()
+            {
+                actions.push(SidebarAction::BuildRoute);
+            }
+        });
+
+    ui.add_space(8.0);
+
+    // 3. Dedicated Marker Category Selector for Navigation
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Loại Vật Phẩm Điều Hướng")
+                .size(12.0)
+                .strong()
+                .color(GOLD_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if compact_link(ui, "Bỏ chọn").clicked() {
+                actions.push(SidebarAction::ClearRouteLabels);
+            }
+            if compact_link(ui, "Đang hiện").clicked() {
+                actions.push(SidebarAction::SyncRouteLabelsFromVisible);
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    draw_route_search_bar(ui, state);
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        let only_vis = *state.route_only_visible_on_map;
+        if action_button(
+            ui,
+            if only_vis {
+                "Đang lọc: Loại bật trên map"
+            } else {
+                "Hiện tất cả loại vật phẩm"
+            },
+            only_vis,
+            false,
+            Vec2::new(ui.available_width(), 24.0),
+            true,
+        )
+        .clicked()
+        {
+            *state.route_only_visible_on_map = !only_vis;
+        }
+    });
+
+    ui.add_space(6.0);
+    draw_route_category_grid(ui, state, actions);
+}
+
+fn draw_route_search_bar(ui: &mut egui::Ui, state: &mut SidebarState<'_>) {
+    let output = egui::Frame::NONE
+        .fill(BG_VOID)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                theme::draw_vector_icon(
+                    ui.painter(),
+                    icon_rect.center(),
+                    theme::ICON_SM,
+                    VectorIcon::Search,
+                    TEXT_SECONDARY,
+                );
+                let edit = ui.add(
+                    egui::TextEdit::singleline(state.route_search)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Tìm vật phẩm đưa vào route...")
+                        .desired_width((ui.available_width() - 36.0).max(40.0))
+                        .text_color(TEXT_PRIMARY),
+                );
+                if !state.route_search.is_empty()
+                    && icon_button(ui, VectorIcon::Close, "Xóa tìm kiếm").clicked()
+                {
+                    state.route_search.clear();
+                }
+                edit.has_focus()
+            })
+            .inner
+        });
+    if output.inner {
+        ui.painter().rect_stroke(
+            output.response.rect,
+            CornerRadius::same(theme::RADIUS_PILL),
+            Stroke::new(1.0, ANEMO_ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn draw_route_category_grid(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let query = state.route_search.trim().to_lowercase();
+    let only_vis = *state.route_only_visible_on_map;
+    egui::ScrollArea::vertical()
+        .id_salt("route_category_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut any_shown = false;
+            for group in state.filter_groups {
+                let filtered: Vec<&SidebarFilterItem> = group
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        let matches_query = query.is_empty()
+                            || item.search_name.to_lowercase().contains(&query)
+                            || item.label_id.to_string().contains(&query);
+                        if !matches_query {
+                            return false;
+                        }
+                        if only_vis {
+                            state.visible_label_ids.contains(&item.label_id)
+                                || state.route_label_ids.contains(&item.label_id)
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    continue;
+                }
+                any_shown = true;
+                let expanded = !query.is_empty()
+                    || !state.route_collapsed_groups.contains(&group.group_key);
+                let selected_count = count_active_in_group(&filtered, state.route_label_ids);
+
+                ui.horizontal(|ui| {
+                    let chevron = disclosure_button(
+                        ui,
+                        expanded,
+                        if expanded {
+                            "Thu gọn nhóm"
+                        } else {
+                            "Mở rộng nhóm"
+                        },
+                    );
+                    if chevron.clicked() && query.is_empty() {
+                        if expanded {
+                            state
+                                .route_collapsed_groups
+                                .insert(group.group_key.clone());
+                        } else {
+                            state.route_collapsed_groups.remove(&group.group_key);
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(&group.title)
+                            .strong()
+                            .size(12.0)
+                            .color(GOLD_PRIMARY),
+                    );
+                    egui::Frame::NONE
+                        .fill(BG_VOID)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_PILL))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{selected_count}/{}", filtered.len()))
+                                    .size(10.0)
+                                    .color(if selected_count > 0 {
+                                        ANEMO_ACCENT
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            );
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if compact_link(ui, "Chọn/Bỏ").clicked() {
+                            actions.push(SidebarAction::ToggleRouteGroupLabels(
+                                group.group_key.clone(),
+                            ));
+                        }
+                    });
+                });
+
+                if expanded {
+                    let card_width = ((ui.available_width() - 6.0) * 0.5).max(0.0);
+                    for row in filtered.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for item in row {
+                                draw_route_label_card(ui, card_width, item, state, actions);
+                            }
+                            if row.len() == 1 {
+                                ui.allocate_exact_size(Vec2::new(card_width, 46.0), Sense::hover());
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+                ui.add_space(4.0);
+            }
+
+            if !any_shown {
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Không có loại vật phẩm nào khớp bộ lọc. Hãy bật loại điểm ở tab Đánh Dấu hoặc tắt lọc 'Loại bật trên map'.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+                );
+            }
+        });
+}
+
+fn draw_route_label_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    item: &SidebarFilterItem,
+    state: &SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let selected = state.route_label_ids.contains(&item.label_id);
+    let visible_on_map = state.visible_label_ids.contains(&item.label_id);
+    let eligible = state
+        .route_eligible_by_label
+        .get(&item.label_id)
+        .copied()
+        .unwrap_or(0);
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if hovered {
+        BG_SURFACE_HOVER
+    } else if selected {
+        Color32::from_rgb(27, 46, 52)
+    } else {
+        BG_SURFACE
+    };
+    let border = if selected {
+        ANEMO_ACCENT
+    } else if hovered {
+        GOLD_PRIMARY
+    } else {
+        BORDER_SUBTLE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_MD),
+        fill,
+        Stroke::new(if selected || hovered { 1.2 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 3.0, rect.bottom())),
+            CornerRadius::same(theme::RADIUS_MD),
+            ANEMO_ACCENT,
+        );
+    }
+
+    let medallion = Rect::from_center_size(
+        Pos2::new(rect.left() + 24.0, rect.center().y),
+        Vec2::splat(30.0),
+    );
+    ui.painter()
+        .circle_filled(medallion.center(), 15.0, BG_VOID);
+    ui.painter().circle_stroke(
+        medallion.center(),
+        14.5,
+        Stroke::new(1.0, if selected { ANEMO_ACCENT } else { GOLD_MUTED }),
+    );
+    if let Some(texture) = state.sidebar_icon_textures.get(&item.label_id) {
+        let texture_size = texture.resolution_vec2();
+        let image_size = texture_size * (22.0 / texture_size.x.max(texture_size.y).max(1.0));
+        let image_rect = Rect::from_center_size(medallion.center(), image_size);
+        let tint = if visible_on_map {
+            Color32::WHITE
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 110)
+        };
+        ui.painter().image(
+            texture.id(),
+            image_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            tint,
+        );
+    } else {
+        ui.painter().circle_filled(
+            medallion.center(),
+            4.0,
+            if selected { ANEMO_ACCENT } else { GOLD_MUTED },
+        );
+    }
+
+    let name = truncate_chars(&item.name, 14);
+    let text_left = rect.left() + 45.0;
+    let text_right = rect.right() - 6.0;
+    let name_color = if selected {
+        TEXT_PRIMARY
+    } else if visible_on_map {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let name_galley = ui.painter().layout(
+        name,
+        egui::FontId::proportional(11.0),
+        name_color,
+        (text_right - text_left).max(10.0),
+    );
+    ui.painter().galley(
+        Pos2::new(text_left, rect.top() + 6.0),
+        name_galley,
+        name_color,
+    );
+
+    let sub_text = if !visible_on_map {
+        "Ẩn trên map".to_owned()
+    } else {
+        format!("{eligible} hợp lệ")
+    };
+    let sub_color = if !visible_on_map {
+        TEXT_MUTED
+    } else if selected && eligible > 0 {
+        ANEMO_ACCENT
+    } else if eligible > 0 {
+        GOLD_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().text(
+        Pos2::new(text_left, rect.bottom() - 8.0),
+        egui::Align2::LEFT_BOTTOM,
+        sub_text,
+        egui::FontId::proportional(10.0),
+        sub_color,
+    );
+    if response.clicked() {
+        actions.push(SidebarAction::ToggleRouteLabel(item.label_id));
+    }
+    response.on_hover_text(format!(
+        "{}\nHợp lệ trên map (chưa ghim): {} / {} tổng\n{}",
+        item.name,
+        eligible,
+        item.count,
+        if visible_on_map {
+            "Click để thêm/bỏ khỏi danh sách điều hướng"
+        } else {
+            "Loại này đang tắt ở tab Đánh Dấu (sẽ không được đưa vào route khi đang tắt)"
+        }
+    ));
+}
+
 fn draw_locator_tab(ui: &mut egui::Ui, state: &SidebarState<'_>, actions: &mut Vec<SidebarAction>) {
     ui.add_space(8.0);
     let live_label = if state.is_live {
@@ -1038,10 +1731,13 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_renders_both_tabs_headlessly() {
+    fn sidebar_renders_all_tabs_headlessly() {
         let context = egui::Context::default();
         let mut filter_search = String::new();
+        let mut route_search = String::new();
         let mut collapsed_groups = HashSet::new();
+        let mut route_collapsed_groups = HashSet::new();
+        let mut route_only_visible_on_map = true;
         let mut regions_expanded = true;
         let areas = vec![SidebarAreaItem {
             area_id: 1,
@@ -1061,11 +1757,14 @@ mod tests {
         }];
         let visible_areas = HashSet::from([1]);
         let visible_labels = HashSet::from([1]);
+        let route_labels = HashSet::from([1]);
+        let route_eligible = HashMap::from([(1, 3)]);
         let textures = HashMap::new();
 
         for (tab, badge_state) in [
             (SidebarTab::Markers, LocatorBadgeState::Live),
             (SidebarTab::Markers, LocatorBadgeState::Ready),
+            (SidebarTab::Route, LocatorBadgeState::Live),
             (SidebarTab::Locator, LocatorBadgeState::Building),
             (SidebarTab::Locator, LocatorBadgeState::Missing),
             (SidebarTab::Locator, LocatorBadgeState::Error),
@@ -1076,13 +1775,17 @@ mod tests {
                 let mut state = SidebarState {
                     active_tab: &mut active_tab,
                     filter_search: &mut filter_search,
+                    route_search: &mut route_search,
                     collapsed_groups: &mut collapsed_groups,
+                    route_collapsed_groups: &mut route_collapsed_groups,
+                    route_only_visible_on_map: &mut route_only_visible_on_map,
                     regions_expanded: &mut regions_expanded,
                     badge_state,
                     locator_ready: true,
                     is_live: false,
                     follow_player: false,
                     has_player: true,
+                    show_markers: true,
                     single_locate_busy: false,
                     auto_bubble_enabled: false,
                     scan_hz: 4.0,
@@ -1096,6 +1799,19 @@ mod tests {
                     visible_area_ids: &visible_areas,
                     filter_groups: &groups,
                     visible_label_ids: &visible_labels,
+                    route_node_count: 15,
+                    route_label_ids: &route_labels,
+                    route_eligible_by_label: &route_eligible,
+                    route_eligible_total: 3,
+                    active_route: Some(SidebarRouteSummary {
+                        completed: 1,
+                        total: 3,
+                        next_order: Some(2),
+                        next_label_name: "Hoa Cecilia".to_owned(),
+                        dist_to_next: Some(42.0),
+                        remaining_dist: 120.0,
+                    }),
+                    route_notice: None,
                     sidebar_icon_textures: &textures,
                 };
                 let _ = draw_genshin_sidebar(ui, &mut state);

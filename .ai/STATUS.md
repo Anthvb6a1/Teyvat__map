@@ -9,7 +9,8 @@
 - Thêm module [src/tray.rs](file:///d:/Teyvat__map/src/tray.rs) dùng `Shell_NotifyIconW` (feature `Win32_UI_Shell` trong [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml)) và tích hợp vào [src/app.rs](file:///d:/Teyvat__map/src/app.rs):
   - Hiển thị icon ở khay hệ thống (Show hidden icons) khi ứng dụng chạy, kể cả lúc thu về bong bóng/chạy ngầm.
   - Click trái/double-click: bật hoặc khôi phục cửa sổ bản đồ; chuột phải: menu `Mở bản đồ (Ctrl+M)`, `Thu về bong bóng (Esc)`, `Thoát Teyvat Map`.
-- Kiểm thử: `cargo test --release` đạt **39/39 passed**, `cargo build --release` thành công, xác nhận `teyvat_map.exe` có icon nhúng.
+- Đảo thứ tự ưu tiên trong [src/capture.rs](file:///d:/Teyvat__map/src/capture.rs) (`capture_hud_roi`): khi tìm thấy `HWND` của game thì ưu tiên **`PrintWindow(PW_RENDERFULLCONTENT)`** trước `DXGI` và `BitBlt`, giúp kéo bong bóng nổi đè trực tiếp lên minimap ingame mà tool vẫn quét được lớp minimap bên dưới.
+- Kiểm thử: `cargo test --release` đạt **39/39 passed**, `cargo build --release` thành công.
 
 ## Đang dở / Vấn đề cần lưu ý
 - Chưa test tương tác GUI trực tiếp với cửa sổ game thật (điều hướng route trên map chính + bong bóng nổi + thao tác trực tiếp trên tray icon).

@@ -748,7 +748,30 @@ impl ScreenCapturer {
         }
         let (roi_w, roi_h) = compute_roi_size(target.width, target.height);
 
-        // Tier 1: DXGI Desktop Duplication (captures Exclusive Fullscreen, MPO, HDR, DWM)
+        // Tier 1 (when Genshin HWND is known): PrintWindow(PW_RENDERFULLCONTENT).
+        // Captures the game window's own DWM surface directly, so placing the floating
+        // bubble (or another window) on top of the in-game minimap does not occlude it.
+        let mut pw_err = None;
+        if target.hwnd().is_some() {
+            match capture_print_window_roi(&target, roi_w, roi_h) {
+                Ok(mat) => {
+                    let luma = mat_max_luma(&mat);
+                    if luma > 5 {
+                        return Ok(CapturedHud {
+                            mat,
+                            full_size: (target.width, target.height),
+                            source_label: target.label,
+                            backend: "PrintWindow",
+                            max_luma: luma,
+                        });
+                    }
+                    pw_err = Some(format!("PrintWindow frame đen (max={luma})"));
+                }
+                Err(e) => pw_err = Some(e),
+            }
+        }
+
+        // Tier 2: DXGI Desktop Duplication (fallback for Exclusive Fullscreen, HDR, or desktop)
         let pt_x = target.left + 10;
         let pt_y = target.top + 10;
         let need_reinit = match &self.duplicator {
@@ -783,27 +806,6 @@ impl ScreenCapturer {
             }
         }
 
-        // Tier 2: PrintWindow(PW_RENDERFULLCONTENT) when target is a specific Genshin window
-        let mut pw_err = None;
-        if target.hwnd().is_some() {
-            match capture_print_window_roi(&target, roi_w, roi_h) {
-                Ok(mat) => {
-                    let luma = mat_max_luma(&mat);
-                    if luma > 5 {
-                        return Ok(CapturedHud {
-                            mat,
-                            full_size: (target.width, target.height),
-                            source_label: target.label,
-                            backend: "PrintWindow",
-                            max_luma: luma,
-                        });
-                    }
-                    pw_err = Some(format!("PrintWindow frame đen (max={luma})"));
-                }
-                Err(e) => pw_err = Some(e),
-            }
-        }
-
         // Tier 3: GDI BitBlt fallback
         match capture_gdi_bitblt_roi(target.left, target.top, roi_w, roi_h) {
             Ok(mat) => {
@@ -818,8 +820,8 @@ impl ScreenCapturer {
             }
             Err(gdi_err) => Err(format!(
                 "{}{}{}",
-                dxgi_err.map(|e| format!("{e} | ")).unwrap_or_default(),
                 pw_err.map(|e| format!("{e} | ")).unwrap_or_default(),
+                dxgi_err.map(|e| format!("{e} | ")).unwrap_or_default(),
                 gdi_err
             )),
         }

@@ -12,7 +12,7 @@
 | Cấu hình & Settings | `src/config.rs` | - | Hằng số (`API_POINT_INFO`), `UserSettings` (`scan_hz`, `auto_bubble`, `show_pinned_markers`, `pinned_marker_ids`, `route_node_count`, `route_label_ids`), `resolve_index_dir` |
 | Dữ liệu bản đồ & Tiles | `src/data.rs`, `spot_kinds.json` | - | 90,298 markers / 719 loại điểm, 65 parent anchors, `PointInfo` + cache ảnh (`point_images/`), `MarkerIndex`, `AssetWorkerPool` tải/giải mã `.webp` |
 | Định vị minimap Hybrid 3 tầng | `src/locator.rs` | `.ai/modules/locator.md` | Visual Odometry → Local Multi-Scale Template/SIFT → Global SIFT+FLANN (`locator_index/`) |
-| Chụp màn hình & Live Tracker | `src/capture.rs` | `.ai/modules/locator.md` | 3 tầng DXGI → `PrintWindow` → `BitBlt`, tự nhận tiến trình `genshinimpact.exe`/`yuanshen.exe`, `LiveTracker` |
+| Chụp màn hình & Live Tracker | `src/capture.rs` | `.ai/modules/locator.md` | 3 tầng `PrintWindow` (khi bắt được `HWND` game, không bị bong bóng che) → `DXGI` → `BitBlt`, tự nhận tiến trình `genshinimpact.exe`/`yuanshen.exe`, `LiveTracker` |
 | Chế độ bong bóng nổi (Chat-head) | `src/bubble.rs` | - | `SharedMapView`, `render_bubble_viewport`, viền vàng kép kiểu la bàn minimap + tick hướng Bắc, vẽ route điều hướng + mũi tên vành + menu chuột phải, Win32 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` + `CreateEllipticRgn` |
 | System Tray (chạy ngầm) | `src/tray.rs` | - | Icon khay hệ thống (`Shell_NotifyIconW`) hiển thị ở vùng Show hidden icons khi chạy/chạy ngầm, click trái bật/khôi phục bản đồ, chuột phải mở menu (`Mở bản đồ`, `Thu về bong bóng`, `Thoát`) |
 | Điều hướng Route chim bay | `src/route.rs` | - | `ActiveRoute`, `collect_route_candidates`, `build_shortest_route` (Fixed-Start Open k-TSP 3 pha), `paint_route_overlay` + clip hình tròn & mũi tên vành bong bóng |

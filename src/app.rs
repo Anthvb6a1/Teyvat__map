@@ -222,6 +222,31 @@ fn compose_marker_rgba(
     ColorImage::from_rgba_unmultiplied([frame_w as usize, frame_h as usize], canvas.as_raw())
 }
 
+fn marker_icon_center_and_radius(
+    marker_pos: Pos2,
+    marker_size: Vec2,
+    underground: bool,
+) -> (Pos2, f32) {
+    let (tip_y, icon_center_y, icon_scale) = if underground {
+        (
+            1.0,
+            UNDERGROUND_MARKER_ICON_CENTER_Y,
+            UNDERGROUND_MARKER_ICON_SCALE,
+        )
+    } else {
+        (
+            MARKER_PIN_TIP_Y,
+            MARKER_PIN_ICON_CENTER_Y,
+            MARKER_PIN_ICON_SCALE,
+        )
+    };
+    let center = Pos2::new(
+        marker_pos.x,
+        marker_pos.y - marker_size.y * (tip_y - icon_center_y),
+    );
+    (center, marker_size.x * icon_scale * 0.5)
+}
+
 pub struct TeyvatMapApp {
     base_dir: PathBuf,
     explicit_index_dir: Option<PathBuf>,
@@ -1923,6 +1948,7 @@ impl TeyvatMapApp {
 
                 // Render markers
                 let mut hover_idx: Option<usize> = None;
+                let mut hover_geometry: Option<(Pos2, f32)> = None;
                 let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                 if self.show_markers {
                     let mut indices = Vec::new();
@@ -1930,7 +1956,6 @@ impl TeyvatMapApp {
                         index.query(left, top, right, bottom, &mut indices);
                     }
                     let mut filtered_indices = Vec::new();
-                    let mut best_d2 = 18.0f32 * 18.0;
                     for idx in indices {
                         let m = &self.markers[idx];
                         if !self.show_underground && m.underground {
@@ -1943,62 +1968,84 @@ impl TeyvatMapApp {
                             continue;
                         }
                         filtered_indices.push(idx);
-                        if let Some(hp) = hover_pos {
-                            let sx = rect.left() + ((m.x - left) * s) as f32;
-                            let sy = rect.top() + ((m.y - top) * s) as f32;
-                            let d2 = (sx - hp.x).powi(2) + (sy - hp.y).powi(2);
-                            if d2 < best_d2 {
-                                best_d2 = d2;
-                                hover_idx = Some(idx);
-                            }
-                        }
                     }
 
                     self.visible_marker_count = filtered_indices.len();
-                    if filtered_indices.len() <= 8000 {
-                        let mut icon_size = if self.zoom <= -4.0 {
-                            32.0
-                        } else if self.zoom <= -2.0 {
-                            48.0
-                        } else if self.zoom <= 0.0 {
-                            64.0
-                        } else {
-                            96.0
-                        };
-                        icon_size = (icon_size * MARKER_SCALE).round().max(1.0);
-                        let n = filtered_indices.len();
-                        if n > 3000 {
-                            icon_size = icon_size.min((24.0 * MARKER_SCALE).round());
-                        } else if n > 1500 {
-                            icon_size = icon_size.min((32.0 * MARKER_SCALE).round());
-                        } else if n > 600 {
-                            icon_size = icon_size.min((40.0 * MARKER_SCALE).round());
-                        }
-                        let icon_sz_i = icon_size as i32;
+                    let mut icon_size = if self.zoom <= -4.0 {
+                        32.0
+                    } else if self.zoom <= -2.0 {
+                        48.0
+                    } else if self.zoom <= 0.0 {
+                        64.0
+                    } else {
+                        96.0
+                    };
+                    icon_size = (icon_size * MARKER_SCALE).round().max(1.0);
+                    let n = filtered_indices.len();
+                    if n > 3000 {
+                        icon_size = icon_size.min((24.0 * MARKER_SCALE).round());
+                    } else if n > 1500 {
+                        icon_size = icon_size.min((32.0 * MARKER_SCALE).round());
+                    } else if n > 600 {
+                        icon_size = icon_size.min((40.0 * MARKER_SCALE).round());
+                    }
+                    let icon_sz_i = icon_size as i32;
+                    let should_render_markers = filtered_indices.len() <= 8000;
+                    let mut best_d2 = f32::INFINITY;
 
-                        for idx in filtered_indices {
-                            let (lid, mx, my, ug) = {
-                                let m = &self.markers[idx];
-                                (m.label_id, m.x, m.y, m.underground)
-                            };
-                            let sx = rect.left() + ((mx - left) * s) as f32;
-                            let sy = rect.top() + ((my - top) * s) as f32;
-                            if sx < rect.left() - 60.0
-                                || sx > rect.right() + 60.0
-                                || sy < rect.top() - 80.0
-                                || sy > rect.bottom() + 40.0
-                            {
-                                continue;
+                    for idx in filtered_indices {
+                        let (lid, mx, my, ug) = {
+                            let m = &self.markers[idx];
+                            (m.label_id, m.x, m.y, m.underground)
+                        };
+                        let sx = rect.left() + ((mx - left) * s) as f32;
+                        let sy = rect.top() + ((my - top) * s) as f32;
+                        let in_render_bounds = sx >= rect.left() - 60.0
+                            && sx <= rect.right() + 60.0
+                            && sy >= rect.top() - 80.0
+                            && sy <= rect.bottom() + 40.0;
+                        let tex = if should_render_markers && in_render_bounds {
+                            self.ensure_marker_texture(ctx, lid, icon_sz_i, ug)
+                        } else {
+                            None
+                        };
+                        let marker_size = tex
+                            .as_ref()
+                            .map(TextureHandle::resolution_vec2)
+                            .unwrap_or_else(|| {
+                                let pin = if ug {
+                                    self.underground_rgba.as_ref().unwrap_or(&self.pin_rgba)
+                                } else {
+                                    &self.pin_rgba
+                                };
+                                let size = icon_sz_i.max(12) as f32;
+                                Vec2::new(
+                                    (size * pin.width() as f32 / pin.height().max(1) as f32)
+                                        .round()
+                                        .max(1.0),
+                                    size,
+                                )
+                            });
+                        let marker_pos = Pos2::new(sx, sy);
+                        let (icon_center, icon_radius) =
+                            marker_icon_center_and_radius(marker_pos, marker_size, ug);
+                        if let Some(hp) = hover_pos {
+                            let d2 = (icon_center.x - hp.x).powi(2)
+                                + (icon_center.y - hp.y).powi(2);
+                            if d2 <= icon_radius * icon_radius && d2 < best_d2 {
+                                best_d2 = d2;
+                                hover_idx = Some(idx);
+                                hover_geometry = Some((icon_center, icon_radius));
                             }
-                            if let Some(tex) = self.ensure_marker_texture(ctx, lid, icon_sz_i, ug) {
-                                let sz = tex.resolution_vec2();
-                                let tip_y = if ug { 1.0 } else { MARKER_PIN_TIP_Y };
-                                let m_rect = Rect::from_min_size(
-                                    Pos2::new(sx - sz.x * 0.5, sy - sz.y * tip_y),
-                                    sz,
-                                );
-                                painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
-                            }
+                        }
+                        if let Some(tex) = tex {
+                            let sz = tex.resolution_vec2();
+                            let tip_y = if ug { 1.0 } else { MARKER_PIN_TIP_Y };
+                            let m_rect = Rect::from_min_size(
+                                Pos2::new(sx - sz.x * 0.5, sy - sz.y * tip_y),
+                                sz,
+                            );
+                            painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
                         }
                     }
                 } else {
@@ -2010,7 +2057,13 @@ impl TeyvatMapApp {
                     let m = &self.markers[idx];
                     let sx = rect.left() + ((m.x - left) * s) as f32;
                     let sy = rect.top() + ((m.y - top) * s) as f32;
-                    painter.circle_stroke(Pos2::new(sx, sy - 14.0), 16.0, Stroke::new(2.0, Color32::WHITE));
+                    if let Some((center, radius)) = hover_geometry {
+                        painter.circle_stroke(
+                            center,
+                            radius,
+                            Stroke::new(2.0, Color32::WHITE),
+                        );
+                    }
                     let name = self
                         .label_map
                         .get(&m.label_id)
@@ -2662,5 +2715,40 @@ mod tests {
     fn wheel_zoom_step_handles_pinch_or_ctrl_zoom() {
         let step = compute_wheel_zoom_step(0.0, 2.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH);
         assert!((step - 1.0).abs() < 1e-6, "got {step}");
+    }
+
+    #[test]
+    fn marker_icon_geometry_uses_surface_icon_center_and_size() {
+        let marker_pos = Pos2::new(100.0, 200.0);
+        let marker_size = Vec2::new(80.0, 100.0);
+        let (center, radius) = marker_icon_center_and_radius(marker_pos, marker_size, false);
+
+        assert_eq!(
+            center,
+            Pos2::new(
+                marker_pos.x,
+                marker_pos.y - marker_size.y * (MARKER_PIN_TIP_Y - MARKER_PIN_ICON_CENTER_Y)
+            )
+        );
+        assert_eq!(radius, marker_size.x * MARKER_PIN_ICON_SCALE * 0.5);
+    }
+
+    #[test]
+    fn marker_icon_geometry_uses_underground_icon_center_and_size() {
+        let marker_pos = Pos2::new(100.0, 200.0);
+        let marker_size = Vec2::new(80.0, 100.0);
+        let (center, radius) = marker_icon_center_and_radius(marker_pos, marker_size, true);
+
+        assert_eq!(
+            center,
+            Pos2::new(
+                marker_pos.x,
+                marker_pos.y - marker_size.y * (1.0 - UNDERGROUND_MARKER_ICON_CENTER_Y)
+            )
+        );
+        assert_eq!(
+            radius,
+            marker_size.x * UNDERGROUND_MARKER_ICON_SCALE * 0.5
+        );
     }
 }

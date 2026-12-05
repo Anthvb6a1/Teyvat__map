@@ -1,5 +1,6 @@
 use crate::bubble::{
-    bubble_viewport_id, render_bubble_viewport, AppCommand, SharedMapView,
+    bubble_viewport_id, draw_camera_fov_cone, render_bubble_viewport, step_heading_smooth,
+    AppCommand, SharedMapView,
 };
 use crate::capture::{find_genshin_target, LiveTracker, ScreenCapturer, TrackerEvent};
 use crate::config::{
@@ -306,6 +307,7 @@ pub struct TeyvatMapApp {
     startup_tx: Sender<StartupEvent>,
     startup_rx: Receiver<StartupEvent>,
     single_locate_busy: bool,
+    camera_heading_display: Option<f32>,
 
     // Bubble / Focus management
     auto_bubble_enabled: bool,
@@ -460,6 +462,7 @@ impl TeyvatMapApp {
             startup_tx,
             startup_rx,
             single_locate_busy: false,
+            camera_heading_display: None,
             suppress_auto_bubble: false,
             restore_grace_until: None,
             prev_focused: None,
@@ -859,6 +862,19 @@ impl TeyvatMapApp {
                     let tile_base = self.meta.tile_base();
                     self.assets.request_tile(tx, ty, tz, &tile_base);
                 }
+                AppCommand::RequestMarkerTexture {
+                    label_id,
+                    icon_size,
+                    underground,
+                } => {
+                    if self
+                        .ensure_marker_texture(ctx, label_id, icon_size, underground)
+                        .is_some()
+                        && self.shared.lock().map(|g| g.bubble_active).unwrap_or(false)
+                    {
+                        ctx.request_repaint_of(bubble_viewport_id());
+                    }
+                }
                 AppCommand::QuitApp => {
                     self.shutdown(ctx);
                 }
@@ -994,6 +1010,9 @@ impl TeyvatMapApp {
         };
         let bubble_active = if let Ok(mut st) = self.shared.lock() {
             st.player_pos = Some([map_x, map_y]);
+            if let Some(ch) = res.camera_heading_rad {
+                st.camera_heading_rad = Some(ch);
+            }
             st.player_footprint_r = res.footprint_radius_z0.max(0.0);
             st.center = self.center;
             st.bubble_active
@@ -2099,42 +2118,74 @@ impl TeyvatMapApp {
                     painter.galley(tip_pos + Vec2::new(7.0, 5.0), galley, Color32::WHITE);
                 }
 
-                // Render player beacon + yellow footprint ring
-                if let Ok(st) = self.shared.lock() {
-                    if let Some([px, py]) = st.player_pos {
-                        let sx = rect.left() + ((px - left) * s) as f32;
-                        let sy = rect.top() + ((py - top) * s) as f32;
-                        let pos_ui = Pos2::new(sx, sy);
-                        let r_fp = (st.player_footprint_r * s) as f32;
-                        if r_fp >= 8.0 {
-                            painter.circle(
-                                pos_ui,
-                                r_fp,
-                                Color32::from_rgba_unmultiplied(56, 189, 248, 28),
-                                Stroke::new(2.0, Color32::from_rgba_unmultiplied(250, 204, 21, 210)),
-                            );
-                        }
-                        painter.circle_filled(
-                            pos_ui,
-                            14.0,
-                            Color32::from_rgba_unmultiplied(34, 197, 94, 70),
-                        );
-                        let tick_stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(248, 250, 252, 220));
-                        painter.line_segment([pos_ui + Vec2::new(-12.0, 0.0), pos_ui + Vec2::new(-7.0, 0.0)], tick_stroke);
-                        painter.line_segment([pos_ui + Vec2::new(7.0, 0.0), pos_ui + Vec2::new(12.0, 0.0)], tick_stroke);
-                        painter.line_segment([pos_ui + Vec2::new(0.0, -12.0), pos_ui + Vec2::new(0.0, -7.0)], tick_stroke);
-                        painter.line_segment([pos_ui + Vec2::new(0.0, 7.0), pos_ui + Vec2::new(0.0, 12.0)], tick_stroke);
+                // Render camera FOV cone + player beacon + yellow footprint ring
+                let player_draw = self.shared.lock().ok().and_then(|st| {
+                    st.player_pos
+                        .map(|p| (p, st.player_footprint_r, st.camera_heading_rad))
+                });
+                if let Some(([px, py], footprint_r, target_cam_heading)) = player_draw {
+                    let sx = rect.left() + ((px - left) * s) as f32;
+                    let sy = rect.top() + ((py - top) * s) as f32;
+                    let pos_ui = Pos2::new(sx, sy);
+                    let r_fp = (footprint_r * s) as f32;
+                    if r_fp >= 8.0 {
                         painter.circle(
                             pos_ui,
-                            6.5,
-                            Color32::from_rgb(34, 197, 94),
-                            Stroke::new(2.4, Color32::from_rgba_unmultiplied(15, 23, 42, 240)),
+                            r_fp,
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 28),
+                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(250, 204, 21, 210)),
                         );
-                        painter.circle_stroke(
-                            pos_ui,
-                            5.0,
-                            Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 255, 255, 235)),
-                        );
+                    }
+                    let dt = ctx.input(|i| i.stable_dt);
+                    let (cam_heading_rad, animating_cam) = step_heading_smooth(
+                        &mut self.camera_heading_display,
+                        target_cam_heading,
+                        dt,
+                    );
+                    if target_cam_heading.is_some() || self.camera_heading_display.is_some() {
+                        let fov_r = if r_fp >= 20.0 {
+                            (r_fp * 0.86).clamp(36.0, 120.0)
+                        } else {
+                            36.0
+                        };
+                        draw_camera_fov_cone(&painter, pos_ui, cam_heading_rad, fov_r);
+                    }
+                    painter.circle_filled(
+                        pos_ui,
+                        14.0,
+                        Color32::from_rgba_unmultiplied(34, 197, 94, 70),
+                    );
+                    let tick_stroke =
+                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(248, 250, 252, 220));
+                    painter.line_segment(
+                        [pos_ui + Vec2::new(-12.0, 0.0), pos_ui + Vec2::new(-7.0, 0.0)],
+                        tick_stroke,
+                    );
+                    painter.line_segment(
+                        [pos_ui + Vec2::new(7.0, 0.0), pos_ui + Vec2::new(12.0, 0.0)],
+                        tick_stroke,
+                    );
+                    painter.line_segment(
+                        [pos_ui + Vec2::new(0.0, -12.0), pos_ui + Vec2::new(0.0, -7.0)],
+                        tick_stroke,
+                    );
+                    painter.line_segment(
+                        [pos_ui + Vec2::new(0.0, 7.0), pos_ui + Vec2::new(0.0, 12.0)],
+                        tick_stroke,
+                    );
+                    painter.circle(
+                        pos_ui,
+                        6.5,
+                        Color32::from_rgb(34, 197, 94),
+                        Stroke::new(2.4, Color32::from_rgba_unmultiplied(15, 23, 42, 240)),
+                    );
+                    painter.circle_stroke(
+                        pos_ui,
+                        5.0,
+                        Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 255, 255, 235)),
+                    );
+                    if animating_cam {
+                        ctx.request_repaint();
                     }
                 }
 
@@ -2429,6 +2480,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             last_z0: (19586.7 + 40.0, 11167.0 - 30.0),
             last_scale_z1: 0.833,
             last_crop_gray: None,
+            last_camera_heading_rad: None,
             last_anchor_ts: Instant::now(),
             odometry_streak: 0,
             lost_frames: 0,
@@ -2534,6 +2586,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
                 last_z0: (9874.0, 12980.0),
                 last_scale_z1: 0.28,
                 last_crop_gray: Some(ex_n.crop_gray),
+                last_camera_heading_rad: None,
                 last_anchor_ts: Instant::now(),
                 odometry_streak: 0,
                 lost_frames: 0,
@@ -2571,9 +2624,13 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = times[times.len() / 2];
+        let fov_str = res
+            .camera_heading_rad
+            .map(|h| format!("{:.1}°", h.to_degrees()))
+            .unwrap_or_else(|| "None".to_string());
         println!(
-            "Sample global: z0=({:.2}, {:.2}), warm median={:.2} ms, inliers={}",
-            res.x_z0, res.y_z0, med, res.inliers
+            "Sample global: z0=({:.2}, {:.2}), fov={}, warm median={:.2} ms, inliers={}",
+            res.x_z0, res.y_z0, fov_str, med, res.inliers
         );
 
         let roi = opencv::core::Mat::roi(&sample, opencv::core::Rect::new(0, 0, 300, 260))

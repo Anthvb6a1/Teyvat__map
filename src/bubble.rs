@@ -2,8 +2,9 @@ use crate::config::{
     MARKER_PIN_TIP_Y, MAX_SCAN_HZ, MIN_SCAN_HZ, TILE_SIZE,
 };
 use crate::data::{Marker, MarkerIndex};
+use crate::locator::{shortest_angle_diff, wrap_angle_rad};
 use eframe::egui::{
-    self, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2,
+    self, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2,
     ViewportBuilder, ViewportCommand, ViewportId,
 };
 use lru::LruCache;
@@ -43,6 +44,7 @@ pub enum AppCommand {
     BubbleMoved([f32; 2]),
     DisableAutoBubble,
     RequestTile { tx: i32, ty: i32, tz: i32 },
+    RequestMarkerTexture { label_id: i64, icon_size: i32, underground: bool },
     QuitApp,
 }
 
@@ -53,6 +55,7 @@ pub struct SharedMapView {
     pub tile_max_z: i32,
     pub center: [f64; 2],
     pub player_pos: Option<[f64; 2]>,
+    pub camera_heading_rad: Option<f32>,
     pub player_footprint_r: f64,
     pub show_markers: bool,
     pub show_underground: bool,
@@ -82,6 +85,7 @@ pub struct SharedMapView {
     press_win_pos: [f32; 2],
     applied_hwnd: isize,
     applied_diameter: i32,
+    bubble_camera_heading_display: Option<f32>,
 }
 
 impl SharedMapView {
@@ -93,6 +97,7 @@ impl SharedMapView {
             tile_max_z: 0,
             center: [0.0, 0.0],
             player_pos: None,
+            camera_heading_rad: None,
             player_footprint_r: 0.0,
             show_markers: true,
             show_underground: false,
@@ -118,6 +123,7 @@ impl SharedMapView {
             press_win_pos: [100.0, 100.0],
             applied_hwnd: 0,
             applied_diameter: 0,
+            bubble_camera_heading_display: None,
         }
     }
 
@@ -203,6 +209,72 @@ fn get_cursor_screen_xy() -> Option<[i32; 2]> {
             None
         }
     }
+}
+
+/// Smoothly advances `display` toward `target` along the shortest angular arc.
+/// Returns `(angle_to_draw, needs_repaint)`.
+pub fn step_heading_smooth(
+    display: &mut Option<f32>,
+    target: Option<f32>,
+    dt: f32,
+) -> (f32, bool) {
+    let Some(t_raw) = target else {
+        return (display.unwrap_or(0.0), false);
+    };
+    let t = wrap_angle_rad(t_raw);
+    let Some(cur) = *display else {
+        *display = Some(t);
+        return (t, false);
+    };
+    let diff = shortest_angle_diff(cur, t);
+    if diff.abs() < 0.005 {
+        *display = Some(t);
+        return (t, false);
+    }
+    let alpha = 1.0 - (-dt.clamp(0.001, 0.05) * 18.0).exp();
+    let next = wrap_angle_rad(cur + diff * alpha);
+    *display = Some(next);
+    (next, true)
+}
+
+/// Draws the translucent Genshin-style camera FOV light cone (~88° sector)
+/// rotated independently to `heading_rad` (`0.0` = North `-y`, `+PI/2` = East `+x`).
+pub fn draw_camera_fov_cone(painter: &Painter, center: Pos2, heading_rad: f32, radius: f32) {
+    if radius <= 2.0 {
+        return;
+    }
+    const SEG: usize = 24;
+    let half_fov = 44.0f32.to_radians();
+    let r1 = radius * 0.52;
+    let r2 = radius;
+
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, Color32::from_rgba_unmultiplied(235, 248, 255, 135));
+
+    let mid_col = Color32::from_rgba_unmultiplied(220, 242, 255, 68);
+    for i in 0..=SEG {
+        let frac = (i as f32 / SEG as f32) * 2.0 - 1.0;
+        let ang = heading_rad + frac * half_fov;
+        let pt = Pos2::new(center.x + r1 * ang.sin(), center.y - r1 * ang.cos());
+        mesh.colored_vertex(pt, mid_col);
+    }
+
+    let outer_col = Color32::from_rgba_unmultiplied(210, 238, 255, 0);
+    for i in 0..=SEG {
+        let frac = (i as f32 / SEG as f32) * 2.0 - 1.0;
+        let ang = heading_rad + frac * half_fov;
+        let pt = Pos2::new(center.x + r2 * ang.sin(), center.y - r2 * ang.cos());
+        mesh.colored_vertex(pt, outer_col);
+    }
+
+    let mid_start = 1u32;
+    let outer_start = mid_start + (SEG as u32 + 1);
+    for i in 0..SEG as u32 {
+        mesh.add_triangle(0, mid_start + i, mid_start + i + 1);
+        mesh.add_triangle(mid_start + i, outer_start + i, outer_start + i + 1);
+        mesh.add_triangle(mid_start + i, outer_start + i + 1, mid_start + i + 1);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapView>>) {
@@ -403,10 +475,15 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
             });
 
             // Paint circular map content inside the yellow footprint ring
+            let dt = b_ctx.input(|i| i.stable_dt);
             let painter = ui.painter_at(rect);
-            let need_tiles = paint_bubble_contents(&painter, rect, margin, &shared_clone);
+            let (need_tiles, animating_heading) =
+                paint_bubble_contents(&painter, rect, margin, &shared_clone, dt);
             if wake_root || need_tiles {
                 b_ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            if animating_heading {
+                b_ctx.request_repaint();
             }
         });
     });
@@ -417,7 +494,8 @@ fn paint_bubble_contents(
     rect: Rect,
     margin: f32,
     shared: &Arc<Mutex<SharedMapView>>,
-) -> bool {
+    dt: f32,
+) -> (bool, bool) {
     let center_ui = rect.center();
     let bubble_r = (rect.width().min(rect.height()) * 0.5 - margin).max(20.0);
 
@@ -490,7 +568,7 @@ fn paint_bubble_contents(
         }
     }
 
-    let had_missing = !missing_tiles.is_empty();
+    let mut had_missing = !missing_tiles.is_empty();
     for (tx, ty, tz) in missing_tiles {
         st.commands.push(AppCommand::RequestTile { tx, ty, tz });
     }
@@ -503,6 +581,8 @@ fn paint_bubble_contents(
         }
         let icon_size = ((bubble_r * 0.26).round() as i32).clamp(18, 32);
         let mut drawn_markers = 0usize;
+        let mut requested_markers: HashSet<(i64, bool)> = HashSet::new();
+        let mut pending_marker_reqs: Vec<AppCommand> = Vec::new();
         for idx in indices {
             let m = &st.markers[idx];
             if !st.show_underground && m.underground {
@@ -530,21 +610,56 @@ fn paint_bubble_contents(
                 );
                 painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
             } else {
-                let pin_w = (icon_size as f32 * st.marker_pin_aspect).round().max(1.0);
-                painter.circle_filled(
-                    Pos2::new(msx, msy - icon_size as f32 * 0.5),
-                    pin_w * 0.35,
-                    Color32::from_rgb(56, 189, 248),
-                );
+                if requested_markers.insert((m.label_id, m.underground)) {
+                    pending_marker_reqs.push(AppCommand::RequestMarkerTexture {
+                        label_id: m.label_id,
+                        icon_size,
+                        underground: m.underground,
+                    });
+                    had_missing = true;
+                }
+                if let Some((_, tex)) = st
+                    .marker_textures
+                    .iter()
+                    .find(|(&(lid, _, ug), _)| lid == m.label_id && ug == m.underground)
+                {
+                    let raw_sz = tex.resolution_vec2();
+                    let scale = if raw_sz.y > 0.0 {
+                        icon_size as f32 / raw_sz.y
+                    } else {
+                        1.0
+                    };
+                    let sz = raw_sz * scale;
+                    let tip_y = if m.underground { 1.0 } else { MARKER_PIN_TIP_Y };
+                    let m_rect = Rect::from_min_size(
+                        Pos2::new(msx - sz.x * 0.5, msy - sz.y * tip_y),
+                        sz,
+                    );
+                    painter.image(tex.id(), m_rect, full_uv, Color32::WHITE);
+                } else {
+                    let pin_w = (icon_size as f32 * st.marker_pin_aspect).round().max(1.0);
+                    painter.circle_filled(
+                        Pos2::new(msx, msy - icon_size as f32 * 0.5),
+                        pin_w * 0.35,
+                        Color32::from_rgb(56, 189, 248),
+                    );
+                }
             }
             drawn_markers += 1;
             if drawn_markers >= 350 {
                 break;
             }
         }
+        st.commands.extend(pending_marker_reqs);
     }
 
-    // Center player beacon
+    // Center camera FOV cone + player beacon
+    let target_cam = st.camera_heading_rad;
+    let (cam_heading_rad, animating_cam) =
+        step_heading_smooth(&mut st.bubble_camera_heading_display, target_cam, dt);
+    if target_cam.is_some() || st.bubble_camera_heading_display.is_some() {
+        draw_camera_fov_cone(painter, center_ui, cam_heading_rad, bubble_r * 0.88);
+    }
     painter.circle_filled(
         center_ui,
         11.0,
@@ -600,7 +715,7 @@ fn paint_bubble_contents(
             Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 23, 42, 245)),
         );
     }
-    had_missing
+    (had_missing, animating_cam)
 }
 
 #[cfg(test)]
@@ -621,5 +736,28 @@ mod tests {
             .map(|&dy| compute_bubble_zoom_factor(-dy, 1.0, 40.0))
             .product();
         assert!((total_neg - (1.0 / 1.12)).abs() < 1e-6, "got {total_neg}");
+    }
+
+    #[test]
+    fn heading_smooth_takes_shortest_arc_and_stops_repaint() {
+        let mut display = Some(170.0f32.to_radians());
+        let target = Some((-170.0f32).to_radians());
+        let (first, need_repaint) = step_heading_smooth(&mut display, target, 0.016);
+        assert!(need_repaint);
+        let deg = first.to_degrees();
+        assert!(
+            deg > 170.0 || deg < -170.0,
+            "expected shortest arc through +-180, got {deg}"
+        );
+
+        let mut converged = false;
+        for _ in 0..120 {
+            let (_, repaint) = step_heading_smooth(&mut display, target, 0.016);
+            if !repaint {
+                converged = true;
+                break;
+            }
+        }
+        assert!(converged, "heading smoothing should converge and stop repainting");
     }
 }

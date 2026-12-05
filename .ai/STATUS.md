@@ -1,13 +1,12 @@
 # Project Status
 
-- **Updated:** 2026-12-05 15:05
-- **Branch / Focus:** `main` — Thêm bộ lọc hiển thị marker theo vùng (`area_id`)
+- **Updated:** 2026-12-05 16:40
+- **Branch / Focus:** `main` — Chấm vị trí xanh + quạt sáng FOV camera xoay mượt (bản đồ chính & bong bóng)
 
 ## Vừa làm xong
-- Thêm chức năng lọc marker theo vùng (`Vùng hiển thị`) trong `src/app.rs`, ánh xạ tên vùng (`Mondstadt`, `Liyue`, `Inazuma`, `Sumeru`, `Fontaine`, `Natlan`, `Nod-Krai`, `Snezhnaya`, `Khác`) trong `src/data.rs`, đồng bộ sang chế độ bong bóng ở `src/bubble.rs`, và lưu cấu hình `visible_area_ids` trong `src/config.rs`.
-- `cargo test --release` pass **8/8**, `cargo build --release` & `target\release\teyvat_map.exe --self-check` đều pass (`EXIT=0`).
-- Bổ sung Pass 3 `global_city_template` trong `src/locator.rs` (high-pass `2×` coarse đa luồng + `1×` multi-scale + `highpass_masked_corr`); đồng bộ leaf anchors từ `src/app.rs`.
-- Sửa lỗi zoom cuộn chuột quá mức ở `src/app.rs` (`compute_wheel_zoom_step`) và `src/bubble.rs` (`compute_bubble_zoom_factor`).
+- Giữ lại duy nhất quạt sáng FOV camera (`draw_camera_fov_cone`, `step_heading_smooth`) trên cả [src/app.rs](file:///d:/Teyvat__map/src/app.rs) và [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), khôi phục chấm vị trí xanh lá + chữ thập cũ ở tâm.
+- Gỡ bỏ code trích xuất góc mũi tên cyan dư thừa trong [src/locator.rs](file:///d:/Teyvat__map/src/locator.rs); giữ `find_cyan_arrow_centroid` (ngưỡng cyan thuần tách bờ biển) và `estimate_camera_fov_heading` (signed radial-edge 180 bins với điều kiện 2 biên).
+- `cargo test --release` pass **13/13**; `cargo build --release` & `--self-check` pass (`SELF_CHECK_PASSED`), đã chạy lại `teyvat_map.exe`.
 
 ## Đang dở / Vấn đề cần lưu ý
 - Còn khoảng 8 cảnh báo `dead_code` chưa dọn (xem `README.md` mục 7).

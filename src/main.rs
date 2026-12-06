@@ -84,11 +84,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let _ = opencv::core::set_num_threads(2);
+
     let settings = load_user_settings();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Teyvat Interactive Map Viewer")
-        .with_min_inner_size([960.0, 600.0])
-        .with_transparent(true);
+        .with_min_inner_size([960.0, 600.0]);
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/app_icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -104,6 +105,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 

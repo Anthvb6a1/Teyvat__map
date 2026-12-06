@@ -55,7 +55,6 @@ pub struct Marker {
     pub y: f64,
     pub area_id: i64,
     pub underground: bool,
-    pub floor_id: Option<String>,
     pub floor_id_num: Option<i64>,
     pub elevation: Option<u8>,
 }
@@ -773,6 +772,135 @@ pub fn fetch_underground_data(force: bool) -> UndergroundData {
     UndergroundData::default()
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SpotKindsRoot {
+    Wrapped { data: SpotKindsData },
+    Direct(SpotKindsData),
+}
+
+#[derive(Deserialize)]
+struct SpotKindsData {
+    #[serde(default)]
+    label_list: Vec<RawLabel>,
+    #[serde(default)]
+    point_list: Vec<RawPoint>,
+}
+
+#[derive(Deserialize)]
+struct RawLabel {
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    icon_url: Option<String>,
+    #[serde(default)]
+    parent_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawPointGroup {
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    floor_id: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawExtAttrsMap {
+    #[serde(default, rename = "6")]
+    elev: Option<u64>,
+    #[serde(default, rename = "Underground", deserialize_with = "de_ug_flag")]
+    underground_upper: bool,
+    #[serde(default, deserialize_with = "de_ug_flag")]
+    underground: bool,
+}
+
+#[derive(Deserialize)]
+struct RawPoint {
+    #[serde(default)]
+    id: Option<i64>,
+    label_id: Option<i64>,
+    x_pos: Option<f64>,
+    y_pos: Option<f64>,
+    #[serde(default)]
+    area_id: Option<i64>,
+    #[serde(default)]
+    display_state: Option<i64>,
+    #[serde(default)]
+    point_group: Option<RawPointGroup>,
+    #[serde(default)]
+    ext_attrs_map: Option<RawExtAttrsMap>,
+    #[serde(default, rename = "Underground", deserialize_with = "de_ug_flag")]
+    underground_upper: bool,
+    #[serde(default, deserialize_with = "de_ug_flag")]
+    underground: bool,
+}
+
+fn de_opt_i64_or_str<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Vis;
+    impl<'de> serde::de::Visitor<'de> for Vis {
+        type Value = Option<i64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an optional integer or numeric string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(i64::try_from(v).ok())
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<i64>().ok())
+        }
+    }
+    deserializer.deserialize_option(Vis)
+}
+
+fn de_ug_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Vis;
+    impl<'de> serde::de::Visitor<'de> for Vis {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a boolean or string flag")
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().eq_ignore_ascii_case("true"))
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(Vis)
+}
+
 pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, LabelInfo>), String> {
     let spot_path = base_dir.join("spot_kinds.json");
     let raw_bytes =
@@ -782,9 +910,12 @@ pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, Lab
     } else {
         &raw_bytes[..]
     };
-    let val: Value =
+    let parsed: SpotKindsRoot =
         serde_json::from_slice(trimmed).map_err(|e| format!("Lỗi parse spot_kinds.json: {e}"))?;
-    let root = val.get("data").unwrap_or(&val);
+    drop(raw_bytes);
+    let root = match parsed {
+        SpotKindsRoot::Wrapped { data } | SpotKindsRoot::Direct(data) => data,
+    };
 
     let icons_folder = base_dir.join("icons_data").join("icons");
     let mut local_files: HashMap<String, PathBuf> = HashMap::new();
@@ -804,107 +935,66 @@ pub fn load_spot_kinds(base_dir: &Path) -> Result<(Vec<Marker>, HashMap<i64, Lab
         }
     }
 
-    let mut label_map: HashMap<i64, LabelInfo> = HashMap::new();
-    if let Some(labels) = root.get("label_list").and_then(|v| v.as_array()) {
-        for item in labels {
-            let Some(lid) = item.get("id").and_then(|v| v.as_i64()) else {
-                continue;
-            };
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let raw_url = item
-                .get("icon")
-                .or_else(|| item.get("icon_url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if raw_url.is_empty() {
-                continue;
-            }
-            let clean_url = raw_url.split('?').next().unwrap_or(raw_url).to_string();
-            let filename = clean_url.rsplit('/').next().unwrap_or("");
-            let local_file = local_files.get(filename).cloned();
-            let parent_id = item.get("parent_id").and_then(|v| v.as_i64());
-            label_map.insert(
-                lid,
-                LabelInfo {
-                    id: lid,
-                    name,
-                    icon_url: clean_url,
-                    local_file,
-                    parent_id,
-                },
-            );
+    let mut label_map: HashMap<i64, LabelInfo> = HashMap::with_capacity(root.label_list.len());
+    for item in root.label_list {
+        let Some(lid) = item.id else {
+            continue;
+        };
+        let raw_url = item
+            .icon
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(item.icon_url.as_deref())
+            .unwrap_or("");
+        if raw_url.is_empty() {
+            continue;
         }
+        let clean_url = raw_url.split('?').next().unwrap_or(raw_url).to_string();
+        let filename = clean_url.rsplit('/').next().unwrap_or("");
+        let local_file = local_files.get(filename).cloned();
+        label_map.insert(
+            lid,
+            LabelInfo {
+                id: lid,
+                name: item.name,
+                icon_url: clean_url,
+                local_file,
+                parent_id: item.parent_id,
+            },
+        );
     }
 
-    let mut markers = Vec::new();
-    if let Some(points) = root.get("point_list").and_then(|v| v.as_array()) {
-        markers.reserve(points.len());
-        for pt in points {
-            let display_state = pt.get("display_state").and_then(|v| v.as_i64()).unwrap_or(1);
-            if display_state != 1 {
-                continue;
-            }
-            let Some(x) = pt.get("x_pos").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            let Some(y) = pt.get("y_pos").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            let Some(label_id) = pt.get("label_id").and_then(|v| v.as_i64()) else {
-                continue;
-            };
-            let id = pt.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let area_id = pt.get("area_id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let point_group = pt.get("point_group").filter(|v| !v.is_null());
-            let floor_id_num = point_group
-                .and_then(|pg| pg.get("floor_id"))
-                .and_then(|f| {
-                    f.as_i64()
-                        .or_else(|| f.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                });
-            let floor_id = floor_id_num
-                .map(|n| n.to_string())
-                .or_else(|| {
-                    point_group
-                        .and_then(|pg| pg.get("floor_id"))
-                        .and_then(|f| f.as_str())
-                        .map(|s| s.to_string())
-                });
-
-            let ext_attrs = pt.get("ext_attrs_map").and_then(|v| v.as_object());
-            let ug_val = pt
-                .get("Underground")
-                .or_else(|| pt.get("underground"))
-                .or_else(|| {
-                    ext_attrs.and_then(|m| m.get("Underground").or_else(|| m.get("underground")))
-                });
-            let ug_flag = match ug_val {
-                Some(Value::Bool(b)) => *b,
-                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
-                _ => false,
-            };
-            let underground = ug_flag || point_group.is_some();
-            let elevation = ext_attrs
-                .and_then(|m| m.get("6"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u8);
-
-            markers.push(Marker {
-                id,
-                label_id,
-                x,
-                y,
-                area_id,
-                underground,
-                floor_id,
-                floor_id_num,
-                elevation,
-            });
+    let mut markers = Vec::with_capacity(root.point_list.len());
+    for pt in root.point_list {
+        if pt.display_state.unwrap_or(1) != 1 {
+            continue;
         }
+        let (Some(x), Some(y), Some(label_id)) = (pt.x_pos, pt.y_pos, pt.label_id) else {
+            continue;
+        };
+        let floor_id_num = pt.point_group.as_ref().and_then(|pg| pg.floor_id);
+        let ext_ug = pt
+            .ext_attrs_map
+            .as_ref()
+            .is_some_and(|m| m.underground_upper || m.underground);
+        let ug_flag = pt.underground_upper || pt.underground || ext_ug;
+        let underground = ug_flag || pt.point_group.is_some();
+        let elevation = pt
+            .ext_attrs_map
+            .as_ref()
+            .and_then(|m| m.elev)
+            .map(|v| v as u8);
+
+        markers.push(Marker {
+            id: pt.id.unwrap_or(0),
+            label_id,
+            x,
+            y,
+            area_id: pt.area_id.unwrap_or(0),
+            underground,
+            floor_id_num,
+            elevation,
+        });
     }
 
     Ok((markers, label_map))
@@ -1065,13 +1155,14 @@ impl AssetWorkerPool {
     pub fn start(ctx: egui::Context, workers: usize) -> Self {
         let (job_tx, job_rx) = crossbeam_channel::unbounded::<AssetJob>();
         let (res_tx, res_rx) = crossbeam_channel::unbounded::<AssetResult>();
+        let shared_client = build_http_client();
 
         for _ in 0..workers.max(2) {
             let rx = job_rx.clone();
             let tx_out = res_tx.clone();
             let ctx_clone = ctx.clone();
+            let client = shared_client.clone();
             std::thread::spawn(move || {
-                let client = build_http_client();
                 while let Ok(job) = rx.recv() {
                     match job {
                         AssetJob::Tile { tx, ty, tz, url } => {
@@ -1419,21 +1510,18 @@ mod tests {
             y: 0.0,
             area_id: 1,
             underground: false,
-            floor_id: None,
             floor_id_num: None,
             elevation: None,
         };
         let b1 = Marker {
             id: 2,
             underground: true,
-            floor_id: Some("372".into()),
             floor_id_num: Some(372),
             ..surface.clone()
         };
         let b2 = Marker {
             id: 3,
             underground: true,
-            floor_id: Some("373".into()),
             floor_id_num: Some(373),
             ..surface.clone()
         };

@@ -61,6 +61,7 @@ pub struct TrackingSession {
     pub last_z0: (f64, f64),
     pub last_scale_z1: f64,
     pub last_crop_gray: Option<Mat>,
+    pub last_crop_small: Option<Mat>,
     pub last_anchor_ts: Instant,
     pub odometry_streak: u32,
     pub lost_frames: u32,
@@ -540,6 +541,10 @@ pub struct TeyvatMinimapLocator {
     sift_local: Ptr<SIFT>,
     bf: Ptr<BFMatcher>,
     anchor_patches_2x: Vec<AnchorPatch2x>,
+    anchor_origin: Option<[f64; 2]>,
+    anchor_box_count: usize,
+    odom_mask_cache: Option<(i32, i32, Mat)>,
+    surface_since: Option<Instant>,
     last_city_template_miss: Option<Instant>,
     last_underground_global_miss: Option<Instant>,
     map_origin: [f64; 2],
@@ -578,26 +583,57 @@ impl TeyvatMinimapLocator {
 
         let (_, sizes) = read_entry(&mut archive, "sizes.npy")?;
         let (_, angles) = read_entry(&mut archive, "angles.npy")?;
-        let (desc_shape, desc_flat) = read_entry(&mut archive, "descriptors.npy")?;
-        if desc_shape.len() != 2 || desc_shape[0] != n_kp || desc_shape[1] != 128 {
-            return Err(format!("Shape descriptors.npy không hợp lệ: {:?}", desc_shape));
+        let mut descriptors =
+            Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0))
+                .map_err(|e| format!("Mat descriptors error: {e}"))?;
+        {
+            let mut f = archive
+                .by_name("descriptors.npy")
+                .map_err(|e| format!("Thiếu entry descriptors.npy trong npz: {e}"))?;
+            let mut prefix = [0u8; 10];
+            f.read_exact(&mut prefix)
+                .map_err(|e| format!("Lỗi đọc header descriptors.npy: {e}"))?;
+            if &prefix[..6] != b"\x93NUMPY" {
+                return Err("Invalid NPY magic header in descriptors.npy".to_string());
+            }
+            let major = prefix[6];
+            let mut hdr_buf = prefix.to_vec();
+            let hdr_len = match major {
+                1 => u16::from_le_bytes([prefix[8], prefix[9]]) as usize,
+                2 | 3 => {
+                    let mut extra = [0u8; 2];
+                    f.read_exact(&mut extra)
+                        .map_err(|e| format!("Lỗi đọc v2 header descriptors.npy: {e}"))?;
+                    hdr_buf.extend_from_slice(&extra);
+                    u32::from_le_bytes([prefix[8], prefix[9], extra[0], extra[1]]) as usize
+                }
+                _ => return Err(format!("Unsupported NPY version {major} in descriptors.npy")),
+            };
+            let hdr_start = hdr_buf.len();
+            hdr_buf.resize(hdr_start + hdr_len, 0);
+            f.read_exact(&mut hdr_buf[hdr_start..])
+                .map_err(|e| format!("Lỗi đọc payload header descriptors.npy: {e}"))?;
+            let hdr = parse_npy_header(&hdr_buf)?;
+            if hdr.descr != "<f4" && hdr.descr != "f4" {
+                return Err(format!("Unsupported descriptors descr: {}", hdr.descr));
+            }
+            if hdr.shape.len() != 2 || hdr.shape[0] != n_kp || hdr.shape[1] != 128 {
+                return Err(format!("Shape descriptors.npy không hợp lệ: {:?}", hdr.shape));
+            }
+            let need = n_kp * 128 * 4;
+            let dst = descriptors
+                .data_bytes_mut()
+                .map_err(|e| format!("descriptors bytes_mut: {e}"))?;
+            if dst.len() < need {
+                return Err("Descriptors Mat buffer too small".to_string());
+            }
+            f.read_exact(&mut dst[..need])
+                .map_err(|e| format!("Lỗi đọc descriptors.npy: {e}"))?;
         }
         let z1_to_z0 = read_entry(&mut archive, "z1_scale_to_z0.npy")
             .ok()
             .and_then(|(_, v)| v.first().copied())
             .unwrap_or(2.0) as f64;
-
-        let mut descriptors =
-            Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0))
-                .map_err(|e| format!("Mat descriptors error: {e}"))?;
-        {
-            let dst = descriptors
-                .data_bytes_mut()
-                .map_err(|e| format!("descriptors bytes_mut: {e}"))?;
-            for (dst_chunk, &val) in dst.chunks_exact_mut(4).zip(desc_flat.iter()) {
-                dst_chunk.copy_from_slice(&val.to_le_bytes());
-            }
-        }
 
         // Memory-map map_z1_gray.npy
         let map_file =
@@ -640,6 +676,10 @@ impl TeyvatMinimapLocator {
             sift_local,
             bf,
             anchor_patches_2x: Vec::new(),
+            anchor_origin: None,
+            anchor_box_count: 0,
+            odom_mask_cache: None,
+            surface_since: None,
             last_city_template_miss: None,
             last_underground_global_miss: None,
             map_origin: DEFAULT_MAP_ORIGIN,
@@ -670,6 +710,12 @@ impl TeyvatMinimapLocator {
     pub fn set_anchor_boxes(&mut self, boxes_map_xy: &[(f64, f64, f64, f64)], origin: [f64; 2]) {
         self.map_origin = origin;
         if boxes_map_xy.is_empty() || self.z1_to_z0 <= 0.0 {
+            return;
+        }
+        if self.anchor_origin == Some(origin)
+            && self.anchor_box_count == boxes_map_xy.len()
+            && !self.anchor_patches_2x.is_empty()
+        {
             return;
         }
         let mut patches = Vec::with_capacity(boxes_map_xy.len());
@@ -745,6 +791,8 @@ impl TeyvatMinimapLocator {
         }
         if !patches.is_empty() {
             self.anchor_patches_2x = patches;
+            self.anchor_origin = Some(origin);
+            self.anchor_box_count = boxes_map_xy.len();
         }
     }
 
@@ -887,34 +935,23 @@ impl TeyvatMinimapLocator {
         } else {
             (crop_roi.try_clone().map_err(|e| format!("Clone crop: {e}"))?, r_in)
         };
-
-        let mut crop_gray = Mat::default();
-        imgproc::cvt_color(
-            &crop,
-            &mut crop_gray,
-            imgproc::COLOR_BGR2GRAY,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )
-        .map_err(|e| format!("cvtColor GRAY: {e}"))?;
-        let mut crop_hsv = Mat::default();
-        imgproc::cvt_color(
-            &crop,
-            &mut crop_hsv,
-            imgproc::COLOR_BGR2HSV,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )
-        .map_err(|e| format!("cvtColor HSV: {e}"))?;
+        let crop = if crop.is_continuous() {
+            crop
+        } else {
+            crop.try_clone().map_err(|e| format!("Clone contiguous crop: {e}"))?
+        };
 
         let side = (2 * r) as usize;
+        let mut crop_gray = Mat::new_rows_cols_with_default(side as i32, side as i32, CV_8UC1, Scalar::all(0.0))
+            .map_err(|e| format!("Gray alloc error: {e}"))?;
         let mut mask_u8 = Mat::new_rows_cols_with_default(side as i32, side as i32, CV_8UC1, Scalar::all(0.0))
             .map_err(|e| format!("Mask alloc error: {e}"))?;
         let r_arrow = (0.21 * r as f64).round().max(12.0) as i32;
         let r_outer2 = (r - 2) * (r - 2);
         let r_arrow2 = r_arrow * r_arrow;
 
-        let hsv_bytes = crop_hsv.data_bytes().map_err(|e| format!("hsv bytes: {e}"))?;
+        let bgr_bytes = crop.data_bytes().map_err(|e| format!("bgr bytes: {e}"))?;
+        let gray_bytes = crop_gray.data_bytes_mut().map_err(|e| format!("gray bytes: {e}"))?;
         let mask_bytes = mask_u8.data_bytes_mut().map_err(|e| format!("mask bytes: {e}"))?;
 
         for y in 0..side {
@@ -924,9 +961,15 @@ impl TeyvatMinimapLocator {
                 let dx = x as i32 - r;
                 let dist2 = dx * dx + dy2;
                 let idx = y * side + x;
-                let s_val = hsv_bytes[idx * 3 + 1];
-                let v_val = hsv_bytes[idx * 3 + 2];
-                let not_white = !(s_val < 28 && v_val > 235);
+                let b_off = idx * 3;
+                let b = bgr_bytes[b_off];
+                let g = bgr_bytes[b_off + 1];
+                let r_ch = bgr_bytes[b_off + 2];
+                gray_bytes[idx] =
+                    ((29u32 * b as u32 + 150u32 * g as u32 + 77u32 * r_ch as u32 + 128) >> 8) as u8;
+                let v = b.max(g).max(r_ch);
+                let mn = b.min(g).min(r_ch);
+                let not_white = !(v > 235 && ((v - mn) as u32) * 255 < 28 * (v as u32));
                 mask_bytes[idx] = if dist2 <= r_outer2 && dist2 >= r_arrow2 && not_white {
                     255
                 } else {
@@ -1176,29 +1219,32 @@ impl TeyvatMinimapLocator {
         res: &Mat,
         excl_rad: i32,
     ) -> Result<Option<(f64, f64, f64, f64, i32, i32)>, String> {
+        #[inline]
+        fn sanitize_f32(v: f32) -> f64 {
+            let vf = v as f64;
+            if vf.is_finite() && (-1.001..=1.001).contains(&vf) {
+                vf
+            } else {
+                -1.0
+            }
+        }
+
         let rows = res.rows();
         let cols = res.cols();
         if rows <= 0 || cols <= 0 {
             return Ok(None);
         }
-        let mut sanitized = vec![-1.0f64; (rows * cols) as usize];
         let mut best_val = f64::NEG_INFINITY;
         let mut best_x = 0i32;
         let mut best_y = 0i32;
 
         for y in 0..rows {
-            let row_off = (y * cols) as usize;
-            for x in 0..cols {
-                let v = *res.at_2d::<f32>(y, x).map_err(|e| format!("res at_2d: {e}"))? as f64;
-                let sv = if v.is_finite() && (-1.001..=1.001).contains(&v) {
-                    v
-                } else {
-                    -1.0
-                };
-                sanitized[row_off + x as usize] = sv;
+            let row = res.at_row::<f32>(y).map_err(|e| format!("res at_row: {e}"))?;
+            for (x, &raw) in row.iter().take(cols as usize).enumerate() {
+                let sv = sanitize_f32(raw);
                 if sv > best_val {
                     best_val = sv;
-                    best_x = x;
+                    best_x = x as i32;
                     best_y = y;
                 }
             }
@@ -1210,25 +1256,26 @@ impl TeyvatMinimapLocator {
 
         let mut second_val = -1.0f64;
         for y in 0..rows {
-            let row_off = (y * cols) as usize;
+            let row = res.at_row::<f32>(y).map_err(|e| format!("res at_row2: {e}"))?;
             let in_y = (y - best_y).abs() <= excl_rad;
-            for x in 0..cols {
-                if in_y && (x - best_x).abs() <= excl_rad {
+            for (x, &raw) in row.iter().take(cols as usize).enumerate() {
+                if in_y && (x as i32 - best_x).abs() <= excl_rad {
                     continue;
                 }
-                let sv = sanitized[row_off + x as usize];
+                let sv = sanitize_f32(raw);
                 if sv > second_val {
                     second_val = sv;
                 }
             }
         }
 
+        let best_row = res.at_row::<f32>(best_y).map_err(|e| format!("res best_row: {e}"))?;
         let mut sub_x = best_x as f64;
         if best_x > 0 && best_x + 1 < cols {
-            let idx = (best_y * cols + best_x) as usize;
-            let l = sanitized[idx - 1];
-            let c = sanitized[idx];
-            let r = sanitized[idx + 1];
+            let bx = best_x as usize;
+            let l = sanitize_f32(best_row[bx - 1]);
+            let c = sanitize_f32(best_row[bx]);
+            let r = sanitize_f32(best_row[bx + 1]);
             let denom = l - 2.0 * c + r;
             if denom.abs() > 1e-6 && denom < 0.0 {
                 sub_x += (0.5 * (l - r) / denom).clamp(-0.5, 0.5);
@@ -1236,10 +1283,12 @@ impl TeyvatMinimapLocator {
         }
         let mut sub_y = best_y as f64;
         if best_y > 0 && best_y + 1 < rows {
-            let idx = (best_y * cols + best_x) as usize;
-            let u = sanitized[idx - cols as usize];
-            let c = sanitized[idx];
-            let d = sanitized[idx + cols as usize];
+            let bx = best_x as usize;
+            let up_row = res.at_row::<f32>(best_y - 1).map_err(|e| format!("res up_row: {e}"))?;
+            let dn_row = res.at_row::<f32>(best_y + 1).map_err(|e| format!("res dn_row: {e}"))?;
+            let u = sanitize_f32(up_row[bx]);
+            let c = sanitize_f32(best_row[bx]);
+            let d = sanitize_f32(dn_row[bx]);
             let denom = u - 2.0 * c + d;
             if denom.abs() > 1e-6 && denom < 0.0 {
                 sub_y += (0.5 * (u - d) / denom).clamp(-0.5, 0.5);
@@ -2319,6 +2368,79 @@ impl TeyvatMinimapLocator {
         Ok(Some((res, best_val)))
     }
 
+    pub fn is_crop_stationary(
+        prev_gray: &Mat,
+        curr_gray: &Mat,
+        mask_u8: &Mat,
+        max_mad: f64,
+    ) -> bool {
+        let rows = prev_gray.rows();
+        let cols = prev_gray.cols();
+        if rows <= 0
+            || cols <= 0
+            || curr_gray.rows() != rows
+            || curr_gray.cols() != cols
+            || mask_u8.rows() != rows
+            || mask_u8.cols() != cols
+        {
+            return false;
+        }
+        let max_sum_est = max_mad * (rows as f64 * cols as f64);
+        let mut sum = 0u64;
+        let mut count = 0usize;
+        let w = cols as usize;
+        for y in 0..rows {
+            let Ok(pr) = prev_gray.at_row::<u8>(y) else {
+                return false;
+            };
+            let Ok(cr) = curr_gray.at_row::<u8>(y) else {
+                return false;
+            };
+            let Ok(mr) = mask_u8.at_row::<u8>(y) else {
+                return false;
+            };
+            for x in 0..w {
+                if mr[x] > 0 {
+                    sum += (pr[x] as i32 - cr[x] as i32).unsigned_abs() as u64;
+                    count += 1;
+                }
+            }
+            if (sum as f64) > max_sum_est {
+                return false;
+            }
+        }
+        if count < 64 {
+            return false;
+        }
+        (sum as f64 / count as f64) <= max_mad
+    }
+
+    fn build_odom_mask(tw: i32, th: i32, rc: i32) -> Result<Option<Mat>, String> {
+        let mut mask =
+            Mat::new_rows_cols_with_default(th, tw, CV_8UC1, Scalar::all(0.0))
+                .map_err(|e| format!("odom mask alloc: {e}"))?;
+        let r_in = 0.38 * rc as f64;
+        let r_out = (tw.min(th) as f64 * 0.5) - 1.0;
+        if r_out <= r_in {
+            return Ok(None);
+        }
+        let r_in2 = r_in * r_in;
+        let r_out2 = r_out * r_out;
+        let cx_m = tw as f64 * 0.5;
+        let cy_m = th as f64 * 0.5;
+        let mask_bytes = mask.data_bytes_mut().map_err(|e| format!("odom mask bytes: {e}"))?;
+        for y in 0..th as usize {
+            let dy = y as f64 - cy_m;
+            let dy2 = dy * dy;
+            for x in 0..tw as usize {
+                let dx = x as f64 - cx_m;
+                let d2 = dx * dx + dy2;
+                mask_bytes[y * tw as usize + x] = if d2 >= r_in2 && d2 <= r_out2 { 255 } else { 0 };
+            }
+        }
+        Ok(Some(mask))
+    }
+
     pub fn estimate_minimap_odometry(
         prev_crop_gray: &Mat,
         curr_crop_gray: &Mat,
@@ -2332,9 +2454,6 @@ impl TeyvatMinimapLocator {
 
         let dw = ((cols as f64 * 0.5).round() as i32).max(32);
         let dh = ((rows as f64 * 0.5).round() as i32).max(32);
-        let s_x = dw as f64 / cols as f64;
-        let s_y = dh as f64 / rows as f64;
-
         let mut prev_small = Mat::default();
         imgproc::resize(
             prev_crop_gray,
@@ -2363,35 +2482,111 @@ impl TeyvatMinimapLocator {
         if tw < 16 || th < 16 {
             return Ok(None);
         }
+        let Some(mask) = Self::build_odom_mask(tw, th, rc)? else {
+            return Ok(None);
+        };
+        Self::run_odom_match(&prev_small, &curr_small, &mask, cols, rows, dw, dh, margin, tw, th)
+    }
 
-        let tpl = Mat::roi(&curr_small, Rect::new(margin, margin, tw, th))
+    fn estimate_minimap_odometry_cached(
+        &mut self,
+        prev_crop_gray: &Mat,
+        prev_crop_small: Option<&Mat>,
+        curr_crop_gray: &Mat,
+    ) -> Result<(Option<Mat>, Option<(f64, f64, f64)>), String> {
+        let cols = prev_crop_gray.cols();
+        let rows = prev_crop_gray.rows();
+        if cols != curr_crop_gray.cols() || rows != curr_crop_gray.rows() || cols < 64 || rows < 64
+        {
+            return Ok((None, None));
+        }
+
+        let dw = ((cols as f64 * 0.5).round() as i32).max(32);
+        let dh = ((rows as f64 * 0.5).round() as i32).max(32);
+
+        let mut curr_small = Mat::default();
+        imgproc::resize(
+            curr_crop_gray,
+            &mut curr_small,
+            Size::new(dw, dh),
+            0.0,
+            0.0,
+            imgproc::INTER_AREA,
+        )
+        .map_err(|e| format!("odom resize curr: {e}"))?;
+
+        let prev_small_owned;
+        let prev_small_ref = match prev_crop_small {
+            Some(ps) if ps.cols() == dw && ps.rows() == dh => ps,
+            _ => {
+                let mut ps = Mat::default();
+                imgproc::resize(
+                    prev_crop_gray,
+                    &mut ps,
+                    Size::new(dw, dh),
+                    0.0,
+                    0.0,
+                    imgproc::INTER_AREA,
+                )
+                .map_err(|e| format!("odom resize prev: {e}"))?;
+                prev_small_owned = ps;
+                &prev_small_owned
+            }
+        };
+
+        let rc = dw.min(dh) / 2;
+        let margin = ((0.28 * rc as f64).round() as i32).max(8).min(rc / 2);
+        let tw = dw - 2 * margin;
+        let th = dh - 2 * margin;
+        if tw < 16 || th < 16 {
+            return Ok((Some(curr_small), None));
+        }
+
+        let need_mask = match &self.odom_mask_cache {
+            Some((cw, ch, _)) => *cw != tw || *ch != th,
+            None => true,
+        };
+        if need_mask {
+            let Some(mask) = Self::build_odom_mask(tw, th, rc)? else {
+                return Ok((Some(curr_small), None));
+            };
+            self.odom_mask_cache = Some((tw, th, mask));
+        }
+        let mask_ref = &self.odom_mask_cache.as_ref().unwrap().2;
+        let res = Self::run_odom_match(
+            prev_small_ref,
+            &curr_small,
+            mask_ref,
+            cols,
+            rows,
+            dw,
+            dh,
+            margin,
+            tw,
+            th,
+        )?;
+        Ok((Some(curr_small), res))
+    }
+
+    fn run_odom_match(
+        prev_small: &Mat,
+        curr_small: &Mat,
+        mask: &Mat,
+        cols: i32,
+        rows: i32,
+        dw: i32,
+        dh: i32,
+        margin: i32,
+        tw: i32,
+        th: i32,
+    ) -> Result<Option<(f64, f64, f64)>, String> {
+        let s_x = dw as f64 / cols as f64;
+        let s_y = dh as f64 / rows as f64;
+        let tpl = Mat::roi(curr_small, Rect::new(margin, margin, tw, th))
             .map_err(|e| format!("odom tpl roi: {e}"))?;
 
-        let mut mask =
-            Mat::new_rows_cols_with_default(th, tw, CV_8UC1, Scalar::all(0.0))
-                .map_err(|e| format!("odom mask alloc: {e}"))?;
-        let r_in = 0.38 * rc as f64;
-        let r_out = (tw.min(th) as f64 * 0.5) - 1.0;
-        if r_out <= r_in {
-            return Ok(None);
-        }
-        let r_in2 = r_in * r_in;
-        let r_out2 = r_out * r_out;
-        let cx_m = tw as f64 * 0.5;
-        let cy_m = th as f64 * 0.5;
-        let mask_bytes = mask.data_bytes_mut().map_err(|e| format!("odom mask bytes: {e}"))?;
-        for y in 0..th as usize {
-            let dy = y as f64 - cy_m;
-            let dy2 = dy * dy;
-            for x in 0..tw as usize {
-                let dx = x as f64 - cx_m;
-                let d2 = dx * dx + dy2;
-                mask_bytes[y * tw as usize + x] = if d2 >= r_in2 && d2 <= r_out2 { 255 } else { 0 };
-            }
-        }
-
         let mut res = Mat::default();
-        imgproc::match_template(&prev_small, &tpl, &mut res, imgproc::TM_CCOEFF_NORMED, &mask)
+        imgproc::match_template(prev_small, &tpl, &mut res, imgproc::TM_CCOEFF_NORMED, mask)
             .map_err(|e| format!("odom match_template: {e}"))?;
 
         let Some((best_val, _, sub_x, sub_y, mx, my)) = Self::scan_template_peak(&res, 4)? else {
@@ -2440,6 +2635,7 @@ impl TeyvatMinimapLocator {
                     last_z0: (res.x_z0, res.y_z0),
                     last_scale_z1: res.scale_z1,
                     last_crop_gray: ex.crop_gray.try_clone().ok(),
+                    last_crop_small: None,
                     last_anchor_ts: Instant::now(),
                     odometry_streak: 0,
                     lost_frames: 0,
@@ -2452,12 +2648,66 @@ impl TeyvatMinimapLocator {
         }
 
         if let Some(sess) = session.as_mut() {
+            if sess.active_floor_id.is_some() {
+                self.surface_since = None;
+            } else {
+                let since = self.surface_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(30) {
+                    if let Some(ref mut ug) = self.underground {
+                        ug.clear_gray_cache();
+                    }
+                    self.surface_since = Some(Instant::now());
+                }
+            }
+
+            if ex.has_cyan_arrow
+                && sess.odometry_streak == 0
+                && sess.lost_frames == 0
+                && sess.last_anchor_ts.elapsed() < Duration::from_millis(2500)
+                && sess
+                    .last_crop_gray
+                    .as_ref()
+                    .is_some_and(|prev| Self::is_crop_stationary(prev, &ex.crop_gray, &ex.mask_u8, 1.5))
+            {
+                let scale_z0 = sess.last_scale_z1 * self.z1_to_z0;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                return Ok(Some(LocateResult {
+                    x_z1: sess.last_z0.0 / self.z1_to_z0,
+                    y_z1: sess.last_z0.1 / self.z1_to_z0,
+                    x_z0: sess.last_z0.0,
+                    y_z0: sess.last_z0.1,
+                    scale_z1: sess.last_scale_z1,
+                    scale_z0,
+                    angle_deg: 0.0,
+                    inliers: 100,
+                    total_candidates: 100,
+                    reproj_err: 0.0,
+                    minimap_center: ex.center,
+                    minimap_radius: ex.r_in,
+                    footprint_radius_z0: ex.r as f64 * scale_z0,
+                    crop_mode: ex.mode,
+                    stage: "stationary".to_string(),
+                    elapsed_ms,
+                    timings: LocateTimings {
+                        preprocess_ms: prep_ms,
+                        sift_ms: 0.0,
+                        flann_ms: 0.0,
+                        voting_ransac_ms: (elapsed_ms - prep_ms).max(0.0),
+                    },
+                    underground_floor: sess.active_floor_hit.clone(),
+                }));
+            }
+
             if let Some(cur_fid) = sess.active_floor_id {
                 if ex.has_cyan_arrow {
-                    let odom = if let Some(ref prev_crop) = sess.last_crop_gray {
-                        Self::estimate_minimap_odometry(prev_crop, &ex.crop_gray)?
+                    let (curr_small, odom) = if let Some(prev_crop) = sess.last_crop_gray.as_ref() {
+                        self.estimate_minimap_odometry_cached(
+                            prev_crop,
+                            sess.last_crop_small.as_ref(),
+                            &ex.crop_gray,
+                        )?
                     } else {
-                        None
+                        (None, None)
                     };
                     let scale_z0 = sess.last_scale_z1 * self.z1_to_z0;
                     let pred_z0 = if let Some((mv_x, mv_y, _)) = odom {
@@ -2500,6 +2750,7 @@ impl TeyvatMinimapLocator {
                                 sess.last_z0 = (res.x_z0, res.y_z0);
                                 sess.last_scale_z1 = res.scale_z1;
                                 sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                                sess.last_crop_small = curr_small.clone();
                                 sess.last_anchor_ts = Instant::now();
                                 sess.odometry_streak = 0;
                                 sess.lost_frames = 0;
@@ -2512,6 +2763,7 @@ impl TeyvatMinimapLocator {
                         if sess.odometry_streak < 3 {
                             sess.last_z0 = pred_z0;
                             sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_crop_small = curr_small;
                             sess.odometry_streak = sess.odometry_streak.saturating_add(1);
                             sess.lost_frames = 0;
                             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2570,6 +2822,7 @@ impl TeyvatMinimapLocator {
                                 sess.last_z0 = (res.x_z0, res.y_z0);
                                 sess.last_scale_z1 = res.scale_z1;
                                 sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                                sess.last_crop_small = None;
                                 sess.last_anchor_ts = Instant::now();
                                 sess.odometry_streak = 0;
                                 sess.lost_frames = 0;
@@ -2591,6 +2844,7 @@ impl TeyvatMinimapLocator {
                             sess.last_z0 = (res.x_z0, res.y_z0);
                             sess.last_scale_z1 = res.scale_z1;
                             sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_crop_small = None;
                             sess.last_anchor_ts = Instant::now();
                             sess.odometry_streak = 0;
                             sess.lost_frames = 0;
@@ -2602,10 +2856,14 @@ impl TeyvatMinimapLocator {
                 }
             } else if ex.has_cyan_arrow {
                 // Tier 1: Frame-to-frame visual odometry + fast local map snap
-                let odom = if let Some(ref prev_crop) = sess.last_crop_gray {
-                    Self::estimate_minimap_odometry(prev_crop, &ex.crop_gray)?
+                let (curr_small, odom) = if let Some(prev_crop) = sess.last_crop_gray.as_ref() {
+                    self.estimate_minimap_odometry_cached(
+                        prev_crop,
+                        sess.last_crop_small.as_ref(),
+                        &ex.crop_gray,
+                    )?
                 } else {
-                    None
+                    (None, None)
                 };
                 if let Some((mv_x, mv_y, odom_score)) = odom {
                     let scale_z0 = sess.last_scale_z1 * self.z1_to_z0;
@@ -2643,6 +2901,7 @@ impl TeyvatMinimapLocator {
                         sess.last_z0 = (res.x_z0, res.y_z0);
                         sess.last_scale_z1 = res.scale_z1;
                         sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                        sess.last_crop_small = curr_small;
                         sess.last_anchor_ts = Instant::now();
                         sess.odometry_streak = 0;
                         sess.lost_frames = 0;
@@ -2656,6 +2915,7 @@ impl TeyvatMinimapLocator {
                             sess.last_z0 = (res.x_z0, res.y_z0);
                             sess.last_scale_z1 = res.scale_z1;
                             sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_crop_small = curr_small;
                             sess.last_anchor_ts = Instant::now();
                             sess.odometry_streak = 0;
                             sess.lost_frames = 0;
@@ -2691,6 +2951,7 @@ impl TeyvatMinimapLocator {
                                 sess.last_z0 = (res.x_z0, res.y_z0);
                                 sess.last_scale_z1 = res.scale_z1;
                                 sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                                sess.last_crop_small = curr_small;
                                 sess.last_anchor_ts = Instant::now();
                                 sess.odometry_streak = 0;
                                 sess.lost_frames = 0;
@@ -2704,6 +2965,7 @@ impl TeyvatMinimapLocator {
                     // Pure Odometry Fallback
                     sess.last_z0 = pred_z0;
                     sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                    sess.last_crop_small = curr_small;
                     sess.odometry_streak = sess.odometry_streak.saturating_add(1);
                     sess.lost_frames = 0;
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2748,6 +3010,7 @@ impl TeyvatMinimapLocator {
                         sess.last_z0 = (res.x_z0, res.y_z0);
                         sess.last_scale_z1 = res.scale_z1;
                         sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                        sess.last_crop_small = None;
                         sess.last_anchor_ts = Instant::now();
                         sess.odometry_streak = 0;
                         sess.lost_frames = 0;
@@ -2783,6 +3046,7 @@ impl TeyvatMinimapLocator {
                             sess.last_z0 = (res.x_z0, res.y_z0);
                             sess.last_scale_z1 = res.scale_z1;
                             sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_crop_small = None;
                             sess.last_anchor_ts = Instant::now();
                             sess.odometry_streak = 0;
                             sess.lost_frames = 0;
@@ -2803,6 +3067,7 @@ impl TeyvatMinimapLocator {
                 sess.last_z0 = (res.x_z0, res.y_z0);
                 sess.last_scale_z1 = res.scale_z1;
                 sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                sess.last_crop_small = None;
                 sess.last_anchor_ts = Instant::now();
                 sess.odometry_streak = 0;
                 sess.lost_frames = 0;
@@ -2818,6 +3083,7 @@ impl TeyvatMinimapLocator {
                     sess.last_z0 = (res.x_z0, res.y_z0);
                     sess.last_scale_z1 = res.scale_z1;
                     sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                    sess.last_crop_small = None;
                     sess.last_anchor_ts = Instant::now();
                     sess.odometry_streak = 0;
                     sess.lost_frames = 0;
@@ -3255,5 +3521,69 @@ mod tests {
             "expected low-contrast right half keypoints to be preserved, got {right_half_kps} (total {})",
             sizes.len()
         );
+    }
+
+    #[test]
+    fn is_crop_stationary_accepts_identical_and_rejects_shifted() {
+        let side = 120i32;
+        let mut img_a =
+            Mat::new_rows_cols_with_default(side, side, CV_8UC1, Scalar::all(0.0)).unwrap();
+        let mut img_b =
+            Mat::new_rows_cols_with_default(side, side, CV_8UC1, Scalar::all(0.0)).unwrap();
+        let mut mask =
+            Mat::new_rows_cols_with_default(side, side, CV_8UC1, Scalar::all(255.0)).unwrap();
+        {
+            let ba = img_a.data_bytes_mut().unwrap();
+            let bb = img_b.data_bytes_mut().unwrap();
+            let bm = mask.data_bytes_mut().unwrap();
+            for y in 0..side {
+                for x in 0..side {
+                    let idx = (y * side + x) as usize;
+                    let va = (128.0 + 50.0 * (x as f64 * 0.2).sin() + 40.0 * (y as f64 * 0.25).cos())
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let vb = (128.0
+                        + 50.0 * ((x + 6) as f64 * 0.2).sin()
+                        + 40.0 * ((y - 4) as f64 * 0.25).cos())
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                    ba[idx] = va;
+                    bb[idx] = vb;
+                    if (x - side / 2).abs() < 12 && (y - side / 2).abs() < 12 {
+                        bm[idx] = 0;
+                    }
+                }
+            }
+        }
+        assert!(TeyvatMinimapLocator::is_crop_stationary(
+            &img_a, &img_a, &mask, 1.5
+        ));
+        assert!(!TeyvatMinimapLocator::is_crop_stationary(
+            &img_a, &img_b, &mask, 1.5
+        ));
+    }
+
+    #[test]
+    fn scan_template_peak_handles_nan_and_subpixel() {
+        let mut res =
+            Mat::new_rows_cols_with_default(9, 9, CV_32FC1, Scalar::all(0.1)).unwrap();
+        *res.at_2d_mut::<f32>(0, 0).unwrap() = f32::NAN;
+        *res.at_2d_mut::<f32>(1, 1).unwrap() = f32::INFINITY;
+        *res.at_2d_mut::<f32>(4, 5).unwrap() = 0.90;
+        *res.at_2d_mut::<f32>(4, 4).unwrap() = 0.70;
+        *res.at_2d_mut::<f32>(4, 6).unwrap() = 0.80;
+        *res.at_2d_mut::<f32>(3, 5).unwrap() = 0.75;
+        *res.at_2d_mut::<f32>(5, 5).unwrap() = 0.75;
+        *res.at_2d_mut::<f32>(8, 8).unwrap() = 0.42;
+
+        let (bval, sval, sub_x, sub_y, bx, by) =
+            TeyvatMinimapLocator::scan_template_peak(&res, 2)
+                .unwrap()
+                .expect("should find peak");
+        assert!((bval - 0.90).abs() < 1e-5);
+        assert!((sval - 0.42).abs() < 1e-5);
+        assert_eq!((bx, by), (5, 4));
+        assert!(sub_x > 5.0 && sub_x < 5.5, "sub_x={sub_x}");
+        assert!((sub_y - 4.0).abs() < 1e-5, "sub_y={sub_y}");
     }
 }

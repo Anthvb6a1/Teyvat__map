@@ -1,13 +1,14 @@
 # Project Status
 
-- **Updated:** 2026-12-06 14:28
-- **Branch / Focus:** `main` — Bổ sung hệ thống ghi log lỗi ra file (`logs/teyvat_map.log`) & panic hook
+- **Updated:** 2026-12-06 15:35
+- **Branch / Focus:** `main` — Chuyển renderer `eframe` sang `glow` (OpenGL) & tối ưu cache phân tầng theo chế độ bong bóng
 
 ## Vừa làm xong
-- Thêm [src/logger.rs](file:///d:/Teyvat__map/src/logger.rs): ghi log ra `%USERPROFILE%\.cache\teyvat_map\logs\teyvat_map.log` (tự xoay vòng ở 5 MB sang `.1`), timestamp giờ địa phương (`GetLocalTime`), `log_*_throttled!` chống spam vòng lặp, và global panic hook kèm backtrace cho bản release (`windows_subsystem = "windows"`).
-- Gắn log vào các điểm lỗi/cảnh báo ở [src/main.rs](file:///d:/Teyvat__map/src/main.rs), [src/config.rs](file:///d:/Teyvat__map/src/config.rs), [src/data.rs](file:///d:/Teyvat__map/src/data.rs), [src/capture.rs](file:///d:/Teyvat__map/src/capture.rs), [src/locator.rs](file:///d:/Teyvat__map/src/locator.rs), [src/underground_locator.rs](file:///d:/Teyvat__map/src/underground_locator.rs), [src/tray.rs](file:///d:/Teyvat__map/src/tray.rs), [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
-- Thêm nút `Mở log` trong Debug HUD ([src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs)) để mở nhanh thư mục log.
-- Kiểm thử: `cargo test --release` (50 passed), `cargo build --release`, và `target\release\teyvat_map.exe --self-check` (`SELF_CHECK_PASSED`, `EXIT=0`, log đã ghi timestamp thực tế).
+- Khắc phục lỗi crash `egui-wgpu` (`Failed to create staging buffer for index data`): tắt `wgpu` mặc định, chuyển `eframe` sang backend `glow` trong [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml), đặt `renderer: eframe::Renderer::Glow` trong [src/main.rs](file:///d:/Teyvat__map/src/main.rs), và cập nhật chữ ký `on_exit(&mut self, _gl: Option<&eframe::glow::Context>)` trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
+- Khắc phục nháy map phân tầng khi zoom xa: tăng `underground_textures` lên `256` ở bản đồ chính ([src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs)), và chỉ thu gọn về `24` khi vào chế độ bong bóng (`enter_bubble_mode`) / khôi phục `256` khi mở lại bản đồ (`restore_from_bubble`) trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
+- Tối ưu **CPU & Capture** ([src/capture.rs](file:///d:/Teyvat__map/src/capture.rs), [src/main.rs](file:///d:/Teyvat__map/src/main.rs)): cache `HWND`, tái sử dụng GDI DIB, ưu tiên DXGI copy ROI `300×260` (tự fallback `PrintWindow`), `Condvar` + idle backoff, `opencv::core::set_num_threads(2)`, `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
+- Tối ưu **Locator 2A** & **GPU/VRAM/RAM UI** ([src/locator.rs](file:///d:/Teyvat__map/src/locator.rs), [src/underground_locator.rs](file:///d:/Teyvat__map/src/underground_locator.rs), [src/data.rs](file:///d:/Teyvat__map/src/data.rs), [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), [src/app.rs](file:///d:/Teyvat__map/src/app.rs)): Stationary Frame Diff, 1-pass `extract_minimap`, zero-alloc template scan, `UGIDX002`, `Arc` sharing, LRU cache texture, `SidebarStatsCache`.
+- Kiểm thử: `cargo test --release` (53 passed), `cargo build --release`, và `target\release\teyvat_map.exe --self-check` (`EXIT=0`).
 
 ## Đang dở / Vấn đề cần lưu ý
 - Chưa test tương tác GUI trực tiếp khi chạy/tele liên tục trong game thật giữa mặt đất và các tầng hầm chồng nhau.

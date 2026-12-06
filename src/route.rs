@@ -1570,7 +1570,6 @@ mod tests {
             y: 0.0,
             area_id,
             underground,
-            floor_id: None,
             floor_id_num: None,
             elevation: None,
         };
@@ -1760,7 +1759,6 @@ mod tests {
             y: 0.0,
             area_id,
             underground,
-            floor_id: None,
             floor_id_num: None,
             elevation: None,
         };

@@ -13,9 +13,11 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-const UG_INDEX_MAGIC: &[u8; 8] = b"UGIDX001";
+const UG_INDEX_MAGIC: &[u8; 8] = b"UGIDX002";
 const UG_BG_RGB: [f32; 3] = [35.0, 42.0, 52.0];
 const UG_BG_LUMA: f64 = 41.0;
+const UG_BUCKET_CELL_PX: i32 = 64;
+const UG_BUCKET_MAX_PER_CELL: usize = 24;
 
 struct UndergroundFlannIndex {
     // Drop flann before descriptors because OpenCV FLANN can hold a reference to the training Mat.
@@ -41,7 +43,7 @@ impl UndergroundLocator {
         if ug.floors.is_empty() {
             return None;
         }
-        let mut sift = match SIFT::create(1000, 3, 0.015, 10.0, 1.6, false) {
+        let sift = match SIFT::create(1000, 3, 0.015, 10.0, 1.6, false) {
             Ok(s) => s,
             Err(e) => {
                 crate::log_error!("ug_locator", "SIFT::create thất bại: {e}");
@@ -64,7 +66,7 @@ impl UndergroundLocator {
             return None;
         }
 
-        let index = match load_or_build_index(&floors, &overlay_paths, &mut sift) {
+        let index = match load_or_build_index(&floors, &overlay_paths) {
             Ok(idx) => Some(idx),
             Err(e) => {
                 crate::log_error!("ug_locator", "load_or_build_index thất bại: {e}");
@@ -76,7 +78,7 @@ impl UndergroundLocator {
             floors,
             floor_idx_by_id,
             overlay_paths,
-            gray_cache: LruCache::new(NonZeroUsize::new(64).unwrap()),
+            gray_cache: LruCache::new(NonZeroUsize::new(12).unwrap()),
             index,
             sift,
         })
@@ -84,6 +86,10 @@ impl UndergroundLocator {
 
     pub fn floor_count(&self) -> usize {
         self.floors.len()
+    }
+
+    pub fn clear_gray_cache(&mut self) {
+        self.gray_cache.clear();
     }
 
     fn ensure_floor_gray(&mut self, floor_id: i64) -> Result<&Mat, String> {
@@ -481,7 +487,13 @@ impl UndergroundLocator {
                         continue;
                     }
                     let mpt = idx.pts_local[mi];
-                    let sc_vote = if (0.55..=1.35).contains(&sc) { 0.833 } else { sc };
+                    let sc_vote = if (0.60..=1.15).contains(&sc) {
+                        0.833
+                    } else if (1.35..=2.05).contains(&sc) {
+                        1.666
+                    } else {
+                        sc
+                    };
                     let px = mpt[0] - sc_vote * (qx - rf as f32);
                     let py = mpt[1] - sc_vote * (qy - rf as f32);
                     m_floor.push(idx.floor_indices[mi]);
@@ -748,10 +760,39 @@ fn compute_underground_fingerprint(
     hash
 }
 
+fn bucket_floor_keypoints(
+    kps: &Vector<KeyPoint>,
+    cell_size: i32,
+    max_per_cell: usize,
+) -> Vec<usize> {
+    let cell_size = cell_size.max(1);
+    let mut buckets: HashMap<(i32, i32), Vec<(f32, usize)>> = HashMap::new();
+    for i in 0..kps.len() {
+        let Ok(kp) = kps.get(i) else {
+            continue;
+        };
+        let cx = (kp.pt().x.max(0.0) as i32) / cell_size;
+        let cy = (kp.pt().y.max(0.0) as i32) / cell_size;
+        buckets
+            .entry((cx, cy))
+            .or_default()
+            .push((kp.response(), i));
+    }
+    let mut keep = Vec::new();
+    for mut entries in buckets.into_values() {
+        entries.sort_by(|a, b| b.0.total_cmp(&a.0));
+        entries.truncate(max_per_cell);
+        for (_, idx) in entries {
+            keep.push(idx);
+        }
+    }
+    keep.sort_unstable();
+    keep
+}
+
 fn load_or_build_index(
     floors: &[UndergroundFloor],
     overlay_paths: &HashMap<i64, PathBuf>,
-    sift: &mut Ptr<SIFT>,
 ) -> Result<UndergroundFlannIndex, String> {
     let idx_dir = cache_root().join("underground_index");
     let meta_path = idx_dir.join("ug_meta_v1.bin");
@@ -770,6 +811,9 @@ fn load_or_build_index(
         }
     }
 
+    let mut sift_build = SIFT::create(0, 3, 0.015, 10.0, 1.6, false)
+        .map_err(|e| format!("UG build SIFT::create thất bại: {e}"))?;
+
     let mut pts_local: Vec<[f32; 2]> = Vec::new();
     let mut floor_indices: Vec<u32> = Vec::new();
     let mut sizes: Vec<f32> = Vec::new();
@@ -785,7 +829,7 @@ fn load_or_build_index(
         };
         let mut kps = Vector::<KeyPoint>::new();
         let mut des = Mat::default();
-        if sift
+        if sift_build
             .detect_and_compute(&gray, &mask, &mut kps, &mut des, false)
             .is_err()
         {
@@ -801,8 +845,8 @@ fn load_or_build_index(
             }
             des = tmp;
         }
-        let n = kps.len();
-        for i in 0..n {
+        let keep = bucket_floor_keypoints(&kps, UG_BUCKET_CELL_PX, UG_BUCKET_MAX_PER_CELL);
+        for i in keep {
             let Ok(kp) = kps.get(i) else {
                 continue;
             };
@@ -931,18 +975,19 @@ fn load_cached_index(
     let sizes = read_f32_vec(&mut r, n_kp)?;
     let angles = read_f32_vec(&mut r, n_kp)?;
 
-    let mut desc_raw = vec![0u8; n_kp * 128 * 4];
-    r.read_exact(&mut desc_raw)
-        .map_err(|e| format!("read desc: {e}"))?;
-
     let mut descriptors =
         Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0))
             .map_err(|e| format!("UG load descriptors alloc: {e}"))?;
     {
+        let need = n_kp * 128 * 4;
         let dst = descriptors
             .data_bytes_mut()
             .map_err(|e| format!("UG load descriptors bytes: {e}"))?;
-        dst[..desc_raw.len()].copy_from_slice(&desc_raw);
+        if dst.len() < need {
+            return Err("UG descriptors buffer too small".to_string());
+        }
+        r.read_exact(&mut dst[..need])
+            .map_err(|e| format!("read desc: {e}"))?;
     }
 
     let mut flann_idx =
@@ -1106,5 +1151,31 @@ mod tests {
         assert!(ncc > 0.90, "ncc={ncc}");
         assert!((mx - (lx + cx_local as f64)).abs() < 1.5, "mx={mx}");
         assert!((my - (ly + cy_local as f64)).abs() < 1.5, "my={my}");
+    }
+
+    #[test]
+    fn bucket_floor_keypoints_preserves_sparse_regions_on_large_floor() {
+        let mut kps = Vector::<KeyPoint>::new();
+        for i in 0..40 {
+            let mut kp = KeyPoint::default().unwrap();
+            kp.set_pt(opencv::core::Point2f::new(10.0 + (i % 5) as f32, 12.0 + (i / 5) as f32));
+            kp.set_size(4.0);
+            kp.set_response(100.0 + i as f32);
+            kps.push(kp);
+        }
+        for i in 0..5 {
+            let mut kp = KeyPoint::default().unwrap();
+            kp.set_pt(opencv::core::Point2f::new(30.0 * 64.0 + i as f32, 30.0 * 64.0 + i as f32));
+            kp.set_size(4.0);
+            kp.set_response(1.0 + i as f32);
+            kps.push(kp);
+        }
+
+        let kept = bucket_floor_keypoints(&kps, 64, 24);
+        assert_eq!(kept.len(), 29);
+        assert!(kept.windows(2).all(|w| w[0] < w[1]));
+        // Top 24 responses in cell (0,0) are indices 16..40; all 5 in cell (30,30) are 40..45
+        assert_eq!(&kept[..24], &(16..40).collect::<Vec<_>>()[..]);
+        assert_eq!(&kept[24..], &[40, 41, 42, 43, 44]);
     }
 }

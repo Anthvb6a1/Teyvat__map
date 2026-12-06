@@ -1,16 +1,16 @@
-use crate::bubble::bubble_viewport_id;
+use crate::bubble::SharedMapView;
 use crate::config::{MAX_SCAN_HZ, MIN_SCAN_HZ};
 use crate::locator::{
-    mat_from_bgr_bytes, LocateResult, TeyvatMinimapLocator, TrackingSession, HUD_REF_H, HUD_REF_W,
+    LocateResult, TeyvatMinimapLocator, TrackingSession, HUD_REF_H, HUD_REF_W,
 };
 use crossbeam_channel::Sender;
 use eframe::egui;
-use opencv::core::Mat;
-use opencv::prelude::{MatTraitConst, MatTraitConstManual};
+use opencv::core::{Mat, Scalar, CV_8UC3};
+use opencv::prelude::{MatTraitConst, MatTraitConstManual, MatTraitManual};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT};
@@ -40,8 +40,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetClientRect, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SM_CXSCREEN, SM_CYSCREEN,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
 };
 
 struct HandleGuard(HANDLE);
@@ -55,42 +55,6 @@ impl Drop for HandleGuard {
     }
 }
 
-struct ScreenDcGuard(HDC);
-impl Drop for ScreenDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = ReleaseDC(None, self.0);
-            }
-        }
-    }
-}
-
-struct MemDcGuard(HDC);
-impl Drop for MemDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
-}
-
-struct BitmapGuard(HDC, HBITMAP, HGDIOBJ);
-impl Drop for BitmapGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_invalid() && !self.2.is_invalid() {
-                SelectObject(self.0, self.2);
-            }
-            if !self.1.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.1.0));
-            }
-        }
-    }
-}
-
 struct FrameReleaseGuard(IDXGIOutputDuplication);
 impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
@@ -98,6 +62,111 @@ impl Drop for FrameReleaseGuard {
             let _ = self.0.ReleaseFrame();
         }
     }
+}
+
+struct GdiCaptureCache {
+    hdc_screen: HDC,
+    hdc_mem: HDC,
+    hbm: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits_ptr: *mut c_void,
+    w: i32,
+    h: i32,
+}
+
+unsafe impl Send for GdiCaptureCache {}
+
+impl Drop for GdiCaptureCache {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdc_mem.is_invalid() && !self.old_obj.is_invalid() {
+                SelectObject(self.hdc_mem, self.old_obj);
+            }
+            if !self.hbm.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.hbm.0));
+            }
+            if !self.hdc_mem.is_invalid() {
+                let _ = DeleteDC(self.hdc_mem);
+            }
+            if !self.hdc_screen.is_invalid() {
+                let _ = ReleaseDC(None, self.hdc_screen);
+            }
+        }
+    }
+}
+
+impl GdiCaptureCache {
+    fn ensure(slot: &mut Option<Self>, w: i32, h: i32) -> Result<(HDC, HDC, *const u8), String> {
+        if let Some(c) = slot.as_ref() {
+            if c.w == w && c.h == h && !c.bits_ptr.is_null() {
+                return Ok((c.hdc_screen, c.hdc_mem, c.bits_ptr as *const u8));
+            }
+        }
+        *slot = None;
+        unsafe {
+            let hdc_screen = GetDC(None);
+            if hdc_screen.is_invalid() {
+                return Err("GetDC(None) thất bại.".to_string());
+            }
+            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+            if hdc_mem.is_invalid() {
+                let _ = ReleaseDC(None, hdc_screen);
+                return Err("CreateCompatibleDC thất bại.".to_string());
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let hbm = match CreateDIBSection(
+                Some(hdc_mem),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                None,
+                0,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = DeleteDC(hdc_mem);
+                    let _ = ReleaseDC(None, hdc_screen);
+                    return Err(format!("CreateDIBSection thất bại: {e}"));
+                }
+            };
+            if hbm.is_invalid() || bits_ptr.is_null() {
+                if !hbm.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(hbm.0));
+                }
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(None, hdc_screen);
+                return Err("CreateDIBSection trả về con trỏ rỗng.".to_string());
+            }
+            let old_obj = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
+            let cache = Self {
+                hdc_screen,
+                hdc_mem,
+                hbm,
+                old_obj,
+                bits_ptr,
+                w,
+                h,
+            };
+            let ptr = cache.bits_ptr as *const u8;
+            *slot = Some(cache);
+            Ok((hdc_screen, hdc_mem, ptr))
+        }
+    }
+}
+
+fn alloc_bgr_mat(w: i32, h: i32) -> Result<Mat, String> {
+    Mat::new_rows_cols_with_default(h, w, CV_8UC3, Scalar::all(0.0))
+        .map_err(|e| format!("Mat alloc error: {e}"))
 }
 
 #[derive(Debug, Clone)]
@@ -361,6 +430,12 @@ struct DxgiDuplicator {
     last_roi: Option<(i32, i32, i32, i32, Mat)>,
 }
 
+enum DxgiCaptureResult {
+    Frame(Mat),
+    Timeout(Option<Mat>),
+    Err(bool, String),
+}
+
 impl DxgiDuplicator {
     fn new_for_point(px: i32, py: i32) -> Result<Self, String> {
         unsafe {
@@ -485,32 +560,35 @@ impl DxgiDuplicator {
         top: i32,
         roi_w: i32,
         roi_h: i32,
-    ) -> Result<Mat, (bool, String)> {
+    ) -> DxgiCaptureResult {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res_opt = None;
-            let hr = self.duplication.AcquireNextFrame(50, &mut info, &mut res_opt);
+            let hr = self.duplication.AcquireNextFrame(16, &mut info, &mut res_opt);
             if let Err(err) = hr {
                 let code = err.code();
                 if code == DXGI_ERROR_WAIT_TIMEOUT {
-                    if let Some((lx, ly, lw, lh, ref cached)) = self.last_roi {
-                        if lx == left && ly == top && lw == roi_w && lh == roi_h {
-                            return cached
-                                .try_clone()
-                                .map_err(|e| (false, format!("Clone cached DXGI ROI: {e}")));
+                    let cached = self.last_roi.as_ref().and_then(|(lx, ly, lw, lh, ref m)| {
+                        if *lx == left && *ly == top && *lw == roi_w && *lh == roi_h {
+                            m.try_clone().ok()
+                        } else {
+                            None
                         }
-                    }
-                    return Err((false, "DXGI_WAIT_TIMEOUT".to_string()));
+                    });
+                    return DxgiCaptureResult::Timeout(cached);
                 }
                 let lost = code == DXGI_ERROR_ACCESS_LOST;
-                return Err((lost, format!("AcquireNextFrame: {err}")));
+                return DxgiCaptureResult::Err(lost, format!("AcquireNextFrame: {err}"));
             }
             let _release_guard = FrameReleaseGuard(self.duplication.clone());
 
-            let dxgi_res = res_opt.ok_or_else(|| (false, "AcquireNextFrame empty resource".to_string()))?;
-            let src_tex: ID3D11Texture2D = dxgi_res
-                .cast()
-                .map_err(|e| (false, format!("Cast ID3D11Texture2D: {e}")))?;
+            let Some(dxgi_res) = res_opt else {
+                return DxgiCaptureResult::Err(false, "AcquireNextFrame empty resource".to_string());
+            };
+            let src_tex: ID3D11Texture2D = match dxgi_res.cast() {
+                Ok(t) => t,
+                Err(e) => return DxgiCaptureResult::Err(false, format!("Cast ID3D11Texture2D: {e}")),
+            };
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             src_tex.GetDesc(&mut src_desc);
@@ -522,16 +600,19 @@ impl DxgiDuplicator {
             let cw = roi_w.min(out_w - rx).max(1);
             let ch = roi_h.min(out_h - ry).max(1);
 
-            let staging = self
-                .ensure_staging(cw, ch, src_desc.Format)
-                .map_err(|e| (false, e))?;
+            let staging = match self.ensure_staging(cw, ch, src_desc.Format) {
+                Ok(s) => s,
+                Err(e) => return DxgiCaptureResult::Err(false, e),
+            };
 
-            let src_res: ID3D11Resource = src_tex
-                .cast()
-                .map_err(|e| (false, format!("Cast src ID3D11Resource: {e}")))?;
-            let dst_res: ID3D11Resource = staging
-                .cast()
-                .map_err(|e| (false, format!("Cast dst ID3D11Resource: {e}")))?;
+            let src_res: ID3D11Resource = match src_tex.cast() {
+                Ok(r) => r,
+                Err(e) => return DxgiCaptureResult::Err(false, format!("Cast src ID3D11Resource: {e}")),
+            };
+            let dst_res: ID3D11Resource = match staging.cast() {
+                Ok(r) => r,
+                Err(e) => return DxgiCaptureResult::Err(false, format!("Cast dst ID3D11Resource: {e}")),
+            };
 
             let src_box = D3D11_BOX {
                 left: rx as u32,
@@ -545,62 +626,80 @@ impl DxgiDuplicator {
                 .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, Some(&src_box));
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| (false, format!("Map staging: {e}")))?;
+            if let Err(e) = self.context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+                return DxgiCaptureResult::Err(false, format!("Map staging: {e}"));
+            }
 
+            let mut mat = match alloc_bgr_mat(cw, ch) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.context.Unmap(&dst_res, 0);
+                    return DxgiCaptureResult::Err(false, e);
+                }
+            };
             let pitch = mapped.RowPitch as usize;
             let raw = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * ch as usize);
-            let mut bgr = Vec::with_capacity((cw * ch * 3) as usize);
+            let Ok(dst) = mat.data_bytes_mut() else {
+                self.context.Unmap(&dst_res, 0);
+                return DxgiCaptureResult::Err(false, "Mat data_bytes_mut failed".to_string());
+            };
 
             let fmt = src_desc.Format;
+            let row_bytes = cw as usize * 3;
             if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
                 for row in 0..ch as usize {
                     let line = &raw[row * pitch..row * pitch + cw as usize * 8];
-                    for px in line.chunks_exact(8) {
+                    let out_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+                    for (px, out_px) in line.chunks_exact(8).zip(out_row.chunks_exact_mut(3)) {
                         let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
                         let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
                         let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
-                        bgr.push(linear_to_srgb_u8(b));
-                        bgr.push(linear_to_srgb_u8(g));
-                        bgr.push(linear_to_srgb_u8(r));
+                        out_px[0] = linear_to_srgb_u8(b);
+                        out_px[1] = linear_to_srgb_u8(g);
+                        out_px[2] = linear_to_srgb_u8(r);
                     }
                 }
             } else if fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
                 for row in 0..ch as usize {
                     let line = &raw[row * pitch..row * pitch + cw as usize * 4];
-                    for px in line.chunks_exact(4) {
-                        bgr.push(px[2]);
-                        bgr.push(px[1]);
-                        bgr.push(px[0]);
+                    let out_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+                    for (px, out_px) in line.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
+                        out_px[0] = px[2];
+                        out_px[1] = px[1];
+                        out_px[2] = px[0];
                     }
                 }
             } else if fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
                 for row in 0..ch as usize {
                     let line = &raw[row * pitch..row * pitch + cw as usize * 4];
-                    for px in line.chunks_exact(4) {
-                        bgr.push(px[0]);
-                        bgr.push(px[1]);
-                        bgr.push(px[2]);
+                    let out_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+                    for (px, out_px) in line.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
+                        out_px[0] = px[0];
+                        out_px[1] = px[1];
+                        out_px[2] = px[2];
                     }
                 }
             } else {
                 self.context.Unmap(&dst_res, 0);
-                return Err((false, format!("Unsupported DXGI format: {:?}", fmt)));
+                return DxgiCaptureResult::Err(false, format!("Unsupported DXGI format: {:?}", fmt));
             }
 
             self.context.Unmap(&dst_res, 0);
 
-            let mat = mat_from_bgr_bytes(&bgr, cw, ch).map_err(|e| (false, e))?;
             if let Ok(cloned) = mat.try_clone() {
                 self.last_roi = Some((left, top, roi_w, roi_h, cloned));
             }
-            Ok(mat)
+            DxgiCaptureResult::Frame(mat)
         }
     }
 }
 
-fn capture_print_window_roi(target: &CaptureTarget, roi_w: i32, roi_h: i32) -> Result<Mat, String> {
+fn capture_print_window_roi(
+    gdi_cache: &mut Option<GdiCaptureCache>,
+    target: &CaptureTarget,
+    roi_w: i32,
+    roi_h: i32,
+) -> Result<Mat, String> {
     let hwnd = target
         .hwnd()
         .ok_or_else(|| "Không có HWND cho PrintWindow.".to_string())?;
@@ -610,44 +709,7 @@ fn capture_print_window_roi(target: &CaptureTarget, roi_w: i32, roi_h: i32) -> R
     let cap_h = (off_y + roi_h).min(target.win_height).max(roi_h);
 
     unsafe {
-        let hdc_screen = GetDC(None);
-        if hdc_screen.is_invalid() {
-            return Err("GetDC(None) thất bại.".to_string());
-        }
-        let _screen_guard = ScreenDcGuard(hdc_screen);
-
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        if hdc_mem.is_invalid() {
-            return Err("CreateCompatibleDC thất bại.".to_string());
-        }
-        let _mem_guard = MemDcGuard(hdc_mem);
-
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: cap_w,
-            biHeight: -cap_h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-
-        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let hbm = CreateDIBSection(
-            Some(hdc_mem),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            None,
-            0,
-        )
-        .map_err(|e| format!("CreateDIBSection: {e}"))?;
-        if hbm.is_invalid() || bits_ptr.is_null() {
-            return Err("CreateDIBSection null".to_string());
-        }
-        let old_obj = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
-        let _bmp_guard = BitmapGuard(hdc_mem, hbm, old_obj);
+        let (_hdc_screen, hdc_mem, bits_ptr) = GdiCaptureCache::ensure(gdi_cache, cap_w, cap_h)?;
 
         // PW_RENDERFULLCONTENT = 2 (works for D3D11/Flip-Model windows)
         if !PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(2)).as_bool() {
@@ -655,123 +717,123 @@ fn capture_print_window_roi(target: &CaptureTarget, roi_w: i32, roi_h: i32) -> R
         }
 
         let total = (cap_w * cap_h) as usize;
-        let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, total * 4);
+        let bgra = std::slice::from_raw_parts(bits_ptr, total * 4);
         let cw = roi_w.min(cap_w - off_x).max(1);
         let ch = roi_h.min(cap_h - off_y).max(1);
-        let mut bgr = Vec::with_capacity((cw * ch * 3) as usize);
+        let mut mat = alloc_bgr_mat(cw, ch)?;
+        let dst = mat.data_bytes_mut().map_err(|e| format!("Mat bytes_mut: {e}"))?;
+        let row_bytes = cw as usize * 3;
         for row in 0..ch as usize {
             let y = off_y as usize + row;
-            for col in 0..cw as usize {
-                let x = off_x as usize + col;
-                let idx = (y * cap_w as usize + x) * 4;
-                bgr.push(bgra[idx]);
-                bgr.push(bgra[idx + 1]);
-                bgr.push(bgra[idx + 2]);
+            let src_row = &bgra[(y * cap_w as usize + off_x as usize) * 4..];
+            let out_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+            for (px, out_px) in src_row.chunks_exact(4).take(cw as usize).zip(out_row.chunks_exact_mut(3)) {
+                out_px[0] = px[0];
+                out_px[1] = px[1];
+                out_px[2] = px[2];
             }
         }
-        mat_from_bgr_bytes(&bgr, cw, ch)
+        Ok(mat)
     }
 }
 
-fn capture_gdi_bitblt_roi(left: i32, top: i32, roi_w: i32, roi_h: i32) -> Result<Mat, String> {
+fn capture_gdi_bitblt_roi(
+    gdi_cache: &mut Option<GdiCaptureCache>,
+    left: i32,
+    top: i32,
+    roi_w: i32,
+    roi_h: i32,
+) -> Result<Mat, String> {
     unsafe {
-        let hdc_screen = GetDC(None);
-        if hdc_screen.is_invalid() {
-            return Err("Không lấy được DC màn hình (GetDC thất bại).".to_string());
-        }
-        let _screen_guard = ScreenDcGuard(hdc_screen);
-
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        if hdc_mem.is_invalid() {
-            return Err("CreateCompatibleDC thất bại.".to_string());
-        }
-        let _mem_guard = MemDcGuard(hdc_mem);
-
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: roi_w,
-            biHeight: -roi_h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-
-        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let hbm = CreateDIBSection(
-            Some(hdc_mem),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            None,
-            0,
-        )
-        .map_err(|e| format!("CreateDIBSection thất bại: {e}"))?;
-        if hbm.is_invalid() || bits_ptr.is_null() {
-            return Err("CreateDIBSection trả về con trỏ rỗng.".to_string());
-        }
-        let old_obj = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
-        let _bmp_guard = BitmapGuard(hdc_mem, hbm, old_obj);
+        let (hdc_screen, hdc_mem, bits_ptr) = GdiCaptureCache::ensure(gdi_cache, roi_w, roi_h)?;
 
         BitBlt(hdc_mem, 0, 0, roi_w, roi_h, Some(hdc_screen), left, top, SRCCOPY)
             .map_err(|e| format!("BitBlt chụp màn hình thất bại: {e}"))?;
 
         let npix = (roi_w * roi_h) as usize;
-        let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, npix * 4);
-        let mut bgr = Vec::with_capacity(npix * 3);
-        for px in bgra.chunks_exact(4) {
-            bgr.push(px[0]);
-            bgr.push(px[1]);
-            bgr.push(px[2]);
+        let bgra = std::slice::from_raw_parts(bits_ptr, npix * 4);
+        let mut mat = alloc_bgr_mat(roi_w, roi_h)?;
+        let dst = mat.data_bytes_mut().map_err(|e| format!("Mat bytes_mut: {e}"))?;
+        for (px, out_px) in bgra.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            out_px[0] = px[0];
+            out_px[1] = px[1];
+            out_px[2] = px[2];
         }
-        mat_from_bgr_bytes(&bgr, roi_w, roi_h)
+        Ok(mat)
     }
+}
+
+pub enum CaptureOutcome {
+    Frame(CapturedHud),
+    Unchanged { has_game_hwnd: bool },
+}
+
+fn rects_intersect(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
 pub struct ScreenCapturer {
     duplicator: Option<DxgiDuplicator>,
+    cached_target: Option<(CaptureTarget, Instant)>,
+    gdi_cache: Option<GdiCaptureCache>,
 }
 
 impl ScreenCapturer {
     pub fn new() -> Self {
-        Self { duplicator: None }
+        Self {
+            duplicator: None,
+            cached_target: None,
+            gdi_cache: None,
+        }
     }
 
-    pub fn capture_hud_roi(&mut self) -> Result<CapturedHud, String> {
-        let target = find_genshin_target();
-        if target.width < 640 || target.height < 360 {
-            return Err(format!(
-                "Kích thước cửa sổ không hợp lệ ({}x{}).",
-                target.width, target.height
-            ));
-        }
-        let (roi_w, roi_h) = compute_roi_size(target.width, target.height);
-
-        // Tier 1 (when Genshin HWND is known): PrintWindow(PW_RENDERFULLCONTENT).
-        // Captures the game window's own DWM surface directly, so placing the floating
-        // bubble (or another window) on top of the in-game minimap does not occlude it.
-        let mut pw_err = None;
-        if target.hwnd().is_some() {
-            match capture_print_window_roi(&target, roi_w, roi_h) {
-                Ok(mat) => {
-                    let luma = mat_max_luma(&mat);
-                    if luma > 5 {
-                        return Ok(CapturedHud {
-                            mat,
-                            full_size: (target.width, target.height),
-                            source_label: target.label,
-                            backend: "PrintWindow",
-                            max_luma: luma,
-                        });
+    fn resolve_target(&mut self) -> CaptureTarget {
+        if let Some((ref mut target, ts)) = self.cached_target {
+            if let Some(hwnd) = target.hwnd() {
+                unsafe {
+                    if IsWindow(Some(hwnd)).as_bool()
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                    {
+                        let mut crect = RECT::default();
+                        let mut pt = POINT { x: 0, y: 0 };
+                        if GetClientRect(hwnd, &mut crect).is_ok()
+                            && ClientToScreen(hwnd, &mut pt).as_bool()
+                        {
+                            let cw = crect.right - crect.left;
+                            let ch = crect.bottom - crect.top;
+                            if cw >= 640 && ch >= 360 {
+                                let mut wrect = RECT::default();
+                                let _ = GetWindowRect(hwnd, &mut wrect);
+                                target.left = pt.x;
+                                target.top = pt.y;
+                                target.width = cw;
+                                target.height = ch;
+                                target.win_left = wrect.left;
+                                target.win_top = wrect.top;
+                                target.win_width = (wrect.right - wrect.left).max(cw);
+                                target.win_height = (wrect.bottom - wrect.top).max(ch);
+                                return target.clone();
+                            }
+                        }
                     }
-                    pw_err = Some(format!("PrintWindow frame đen (max={luma})"));
                 }
-                Err(e) => pw_err = Some(e),
+            } else if ts.elapsed() < Duration::from_secs(2) {
+                return target.clone();
             }
         }
+        let fresh = find_genshin_target();
+        self.cached_target = Some((fresh.clone(), Instant::now()));
+        fresh
+    }
 
-        // Tier 2: DXGI Desktop Duplication (fallback for Exclusive Fullscreen, HDR, or desktop)
+    fn try_dxgi(
+        &mut self,
+        target: &CaptureTarget,
+        roi_w: i32,
+        roi_h: i32,
+        allow_unchanged: bool,
+    ) -> Result<Option<CaptureOutcome>, String> {
         let pt_x = target.left + 10;
         let pt_y = target.top + 10;
         let need_reinit = match &self.duplicator {
@@ -789,45 +851,141 @@ impl ScreenCapturer {
                         15,
                         "Không khởi tạo được DXGI Duplicator tại ({pt_x},{pt_y}): {e}"
                     );
+                    return Err(e);
                 }
             }
         }
-        let mut dxgi_err = None;
         if let Some(dup) = &mut self.duplicator {
             match dup.capture_roi(target.left, target.top, roi_w, roi_h) {
-                Ok(mat) => {
+                DxgiCaptureResult::Frame(mat) => {
                     let luma = mat_max_luma(&mat);
                     if luma > 5 {
-                        return Ok(CapturedHud {
+                        return Ok(Some(CaptureOutcome::Frame(CapturedHud {
                             mat,
                             full_size: (target.width, target.height),
-                            source_label: target.label,
+                            source_label: target.label.clone(),
                             backend: "DXGI",
                             max_luma: luma,
-                        });
+                        })));
                     }
-                    dxgi_err = Some(format!("DXGI frame đen (max={luma})"));
+                    return Err(format!("DXGI frame đen (max={luma})"));
                 }
-                Err((lost, msg)) => {
+                DxgiCaptureResult::Timeout(cached_mat) => {
+                    if allow_unchanged {
+                        return Ok(Some(CaptureOutcome::Unchanged {
+                            has_game_hwnd: target.hwnd().is_some(),
+                        }));
+                    }
+                    if let Some(mat) = cached_mat {
+                        let luma = mat_max_luma(&mat);
+                        if luma > 5 {
+                            return Ok(Some(CaptureOutcome::Frame(CapturedHud {
+                                mat,
+                                full_size: (target.width, target.height),
+                                source_label: target.label.clone(),
+                                backend: "DXGI",
+                                max_luma: luma,
+                            })));
+                        }
+                    }
+                    return Err("DXGI_WAIT_TIMEOUT".to_string());
+                }
+                DxgiCaptureResult::Err(lost, msg) => {
                     if lost {
                         self.duplicator = None;
                     }
-                    dxgi_err = Some(msg);
+                    return Err(msg);
+                }
+            }
+        }
+        Err("DXGI unavailable".to_string())
+    }
+
+    pub fn capture_hud_roi_smart(
+        &mut self,
+        bubble_rect_px: Option<[i32; 4]>,
+        prefer_print_window: bool,
+        allow_unchanged: bool,
+    ) -> Result<CaptureOutcome, String> {
+        let target = self.resolve_target();
+        if target.width < 640 || target.height < 360 {
+            return Err(format!(
+                "Kích thước cửa sổ không hợp lệ ({}x{}).",
+                target.width, target.height
+            ));
+        }
+        let (roi_w, roi_h) = compute_roi_size(target.width, target.height);
+        let roi_rect = [
+            target.left,
+            target.top,
+            target.left + roi_w,
+            target.top + roi_h,
+        ];
+        let bubble_overlaps = bubble_rect_px.is_some_and(|br| rects_intersect(br, roi_rect));
+        let use_pw_first = target.hwnd().is_some() && (bubble_overlaps || prefer_print_window);
+
+        let mut pw_err = None;
+        let mut dxgi_err = None;
+
+        if use_pw_first {
+            match capture_print_window_roi(&mut self.gdi_cache, &target, roi_w, roi_h) {
+                Ok(mat) => {
+                    let luma = mat_max_luma(&mat);
+                    if luma > 5 {
+                        return Ok(CaptureOutcome::Frame(CapturedHud {
+                            mat,
+                            full_size: (target.width, target.height),
+                            source_label: target.label,
+                            backend: "PrintWindow",
+                            max_luma: luma,
+                        }));
+                    }
+                    pw_err = Some(format!("PrintWindow frame đen (max={luma})"));
+                }
+                Err(e) => pw_err = Some(e),
+            }
+            match self.try_dxgi(&target, roi_w, roi_h, allow_unchanged) {
+                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(None) => {}
+                Err(e) => dxgi_err = Some(e),
+            }
+        } else {
+            match self.try_dxgi(&target, roi_w, roi_h, allow_unchanged) {
+                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(None) => {}
+                Err(e) => dxgi_err = Some(e),
+            }
+            if target.hwnd().is_some() {
+                match capture_print_window_roi(&mut self.gdi_cache, &target, roi_w, roi_h) {
+                    Ok(mat) => {
+                        let luma = mat_max_luma(&mat);
+                        if luma > 5 {
+                            return Ok(CaptureOutcome::Frame(CapturedHud {
+                                mat,
+                                full_size: (target.width, target.height),
+                                source_label: target.label,
+                                backend: "PrintWindow",
+                                max_luma: luma,
+                            }));
+                        }
+                        pw_err = Some(format!("PrintWindow frame đen (max={luma})"));
+                    }
+                    Err(e) => pw_err = Some(e),
                 }
             }
         }
 
         // Tier 3: GDI BitBlt fallback
-        match capture_gdi_bitblt_roi(target.left, target.top, roi_w, roi_h) {
+        match capture_gdi_bitblt_roi(&mut self.gdi_cache, target.left, target.top, roi_w, roi_h) {
             Ok(mat) => {
                 let luma = mat_max_luma(&mat);
-                Ok(CapturedHud {
+                Ok(CaptureOutcome::Frame(CapturedHud {
                     mat,
                     full_size: (target.width, target.height),
                     source_label: target.label,
                     backend: "BitBlt",
                     max_luma: luma,
-                })
+                }))
             }
             Err(gdi_err) => Err(format!(
                 "{}{}{}",
@@ -835,6 +993,13 @@ impl ScreenCapturer {
                 dxgi_err.map(|e| format!("{e} | ")).unwrap_or_default(),
                 gdi_err
             )),
+        }
+    }
+
+    pub fn capture_hud_roi(&mut self) -> Result<CapturedHud, String> {
+        match self.capture_hud_roi_smart(None, false, false)? {
+            CaptureOutcome::Frame(hud) => Ok(hud),
+            CaptureOutcome::Unchanged { .. } => Err("No new frame".to_string()),
         }
     }
 }
@@ -848,37 +1013,76 @@ pub enum TrackerEvent {
 }
 
 pub struct LiveTracker {
-    running: Arc<AtomicBool>,
+    control: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveTracker {
+    pub fn notify_hz_changed(&self) {
+        self.control.1.notify_all();
+    }
+
     pub fn start(
         locator: Arc<Mutex<TeyvatMinimapLocator>>,
+        shared: Arc<Mutex<SharedMapView>>,
         scan_hz_bits: Arc<AtomicU32>,
         tx: Sender<TrackerEvent>,
         ctx: egui::Context,
     ) -> Self {
-        let running = Arc::new(AtomicBool::new(true));
-        let run_flag = running.clone();
+        let control = Arc::new((Mutex::new(true), Condvar::new()));
+        let ctrl_bg = control.clone();
 
         let handle = std::thread::spawn(move || {
             let mut capturer = ScreenCapturer::new();
             let mut session: Option<TrackingSession> = None;
             let mut last_status_ts = Instant::now() - Duration::from_secs(10);
+            let mut last_sent_ts = Instant::now() - Duration::from_secs(10);
+            let mut last_sent_pos: Option<(f64, f64, Option<i64>)> = None;
             let mut scan_count = 0u64;
             let mut had_lock = false;
+            let mut consecutive_misses = 0u32;
+            let mut prefer_print_window = false;
+            let mut pw_probe_left = 0u32;
+            let mut last_has_game_hwnd = true;
 
-            while run_flag.load(Ordering::Relaxed) {
+            loop {
+                {
+                    let guard = ctrl_bg.0.lock().unwrap();
+                    if !*guard {
+                        break;
+                    }
+                }
                 let iter_start = Instant::now();
                 scan_count += 1;
                 let hz = f32::from_bits(scan_hz_bits.load(Ordering::Relaxed))
                     .clamp(MIN_SCAN_HZ, MAX_SCAN_HZ);
                 let interval = Duration::from_secs_f32(1.0 / hz);
 
-                match capturer.capture_hud_roi() {
-                    Ok(cap) => {
-                        let locate_res = {
+                let bubble_rect_px = shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.bubble_screen_rect_px);
+                let allow_unchanged = had_lock
+                    && session.is_some()
+                    && last_sent_ts.elapsed() < Duration::from_millis(2500);
+                let use_pw = prefer_print_window && pw_probe_left > 0;
+                if pw_probe_left > 0 {
+                    pw_probe_left -= 1;
+                    if pw_probe_left == 0 {
+                        prefer_print_window = false;
+                    }
+                }
+
+                match capturer.capture_hud_roi_smart(bubble_rect_px, use_pw, allow_unchanged) {
+                    Ok(CaptureOutcome::Unchanged { has_game_hwnd }) => {
+                        last_has_game_hwnd = has_game_hwnd;
+                    }
+                    Ok(CaptureOutcome::Frame(mut cap)) => {
+                        last_has_game_hwnd = capturer
+                            .cached_target
+                            .as_ref()
+                            .is_some_and(|(t, _)| t.hwnd().is_some());
+                        let mut locate_res = {
                             let mut guard = locator.lock().map_err(|_| {
                                 crate::log_error_throttled!(
                                     "tracker",
@@ -899,8 +1103,43 @@ impl LiveTracker {
                             }
                         };
 
+                        if matches!(locate_res, Ok(None))
+                            && cap.backend == "DXGI"
+                            && last_has_game_hwnd
+                            && !use_pw
+                        {
+                            if let Ok(CaptureOutcome::Frame(pw_cap)) =
+                                capturer.capture_hud_roi_smart(bubble_rect_px, true, false)
+                            {
+                                if pw_cap.backend == "PrintWindow" {
+                                    let pw_res = {
+                                        let mut guard = locator
+                                            .lock()
+                                            .map_err(|_| "Locator mutex bị khóa.".to_string());
+                                        match guard {
+                                            Ok(ref mut loc) => loc.track_frame(
+                                                &pw_cap.mat,
+                                                &mut session,
+                                                Some(pw_cap.full_size),
+                                                96,
+                                            ),
+                                            Err(e) => Err(e),
+                                        }
+                                    };
+                                    if matches!(pw_res, Ok(Some(_))) {
+                                        cap = pw_cap;
+                                        locate_res = pw_res;
+                                        prefer_print_window = true;
+                                        pw_probe_left = 15;
+                                    }
+                                }
+                            }
+                        }
+
                         match locate_res {
                             Ok(Some(res)) => {
+                                consecutive_misses = 0;
+                                let is_stationary = res.stage == "stationary";
                                 if !had_lock {
                                     had_lock = true;
                                     crate::log_info!(
@@ -912,17 +1151,41 @@ impl LiveTracker {
                                         cap.backend,
                                         cap.source_label
                                     );
+                                    let floor_id = res.underground_floor.as_ref().map(|u| u.floor_id);
+                                    last_sent_pos = Some((res.x_z0, res.y_z0, floor_id));
+                                    last_sent_ts = Instant::now();
+                                    let _ = tx.send(TrackerEvent::Located {
+                                        result: res,
+                                        source_label: format!("{} · {}", cap.backend, cap.source_label),
+                                    });
+                                    ctx.request_repaint();
+                                } else if is_stationary {
+                                    // Stationary frame: skip UI update and repaint
+                                } else {
+                                    let floor_id = res.underground_floor.as_ref().map(|u| u.floor_id);
+                                    let small_delta = last_sent_pos.is_some_and(|(lx, ly, lfid)| {
+                                        lfid == floor_id
+                                            && (res.x_z0 - lx).hypot(res.y_z0 - ly) < 0.5
+                                    });
+                                    if !small_delta || last_sent_ts.elapsed() >= Duration::from_secs(1) {
+                                        last_sent_pos = Some((res.x_z0, res.y_z0, floor_id));
+                                        last_sent_ts = Instant::now();
+                                        let _ = tx.send(TrackerEvent::Located {
+                                            result: res,
+                                            source_label: format!(
+                                                "{} · {}",
+                                                cap.backend, cap.source_label
+                                            ),
+                                        });
+                                        ctx.request_repaint();
+                                    }
                                 }
-                                let _ = tx.send(TrackerEvent::Located {
-                                    result: res,
-                                    source_label: format!("{} · {}", cap.backend, cap.source_label),
-                                });
-                                ctx.request_repaint();
-                                ctx.request_repaint_of(bubble_viewport_id());
                             }
                             Ok(None) => {
+                                consecutive_misses = consecutive_misses.saturating_add(1);
                                 if had_lock {
                                     had_lock = false;
+                                    last_sent_pos = None;
                                     crate::log_warn!(
                                         "tracker",
                                         "Mất dấu minimap sau frame #{scan_count} ({} · {} · {}x{} · max={})",
@@ -955,7 +1218,9 @@ impl LiveTracker {
                                 }
                             }
                             Err(err) => {
+                                consecutive_misses = consecutive_misses.saturating_add(1);
                                 had_lock = false;
+                                last_sent_pos = None;
                                 crate::log_error_throttled!(
                                     "tracker",
                                     "locate_err",
@@ -977,7 +1242,9 @@ impl LiveTracker {
                         }
                     }
                     Err(err) => {
+                        consecutive_misses = consecutive_misses.saturating_add(1);
                         had_lock = false;
+                        last_sent_pos = None;
                         crate::log_error_throttled!(
                             "capture",
                             "capture_err",
@@ -994,32 +1261,36 @@ impl LiveTracker {
                     }
                 }
 
-                // Sleep remaining interval in small increments for instant stop / Hz update
-                loop {
-                    if !run_flag.load(Ordering::Relaxed) {
-                        break;
+                let effective_interval = if !last_has_game_hwnd {
+                    interval.max(Duration::from_millis(2000))
+                } else if consecutive_misses >= 8 {
+                    interval.max(Duration::from_millis(500))
+                } else {
+                    interval
+                };
+                let elapsed = iter_start.elapsed();
+                if elapsed < effective_interval {
+                    let rem = effective_interval.saturating_sub(elapsed);
+                    let guard = ctrl_bg.0.lock().unwrap();
+                    if *guard {
+                        let _ = ctrl_bg.1.wait_timeout(guard, rem);
                     }
-                    let cur_hz = f32::from_bits(scan_hz_bits.load(Ordering::Relaxed))
-                        .clamp(MIN_SCAN_HZ, MAX_SCAN_HZ);
-                    let cur_interval = Duration::from_secs_f32(1.0 / cur_hz);
-                    let elapsed = iter_start.elapsed();
-                    if elapsed >= cur_interval.min(interval.max(cur_interval)) {
-                        break;
-                    }
-                    let rem = cur_interval.saturating_sub(elapsed);
-                    std::thread::sleep(rem.min(Duration::from_millis(15)));
                 }
             }
         });
 
         Self {
-            running,
+            control,
             handle: Some(handle),
         }
     }
 
     pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        {
+            let mut guard = self.control.0.lock().unwrap();
+            *guard = false;
+            self.control.1.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

@@ -13,15 +13,16 @@ use eframe::egui::{
     ViewportBuilder, ViewportCommand, ViewportId,
 };
 use lru::LruCache;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{CreateEllipticRgn, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 pub const BUBBLE_WINDOW_TITLE: &str = "Teyvat Map Bubble";
@@ -49,12 +50,15 @@ pub enum AppCommand {
     BubbleMoved([f32; 2]),
     DisableAutoBubble,
     RequestTile { tx: i32, ty: i32, tz: i32 },
-    RequestMarkerTexture { label_id: i64, icon_size: i32, underground: bool },
+    RequestMarkerTexture { label_id: i64, underground: bool },
     RequestUndergroundOverlay { floor_id: i64, url: String },
     PinNextRouteNode,
     ClearRoute,
     QuitApp,
 }
+
+pub const MAIN_UNDERGROUND_TEXTURE_CAP: usize = 256;
+pub const BUBBLE_UNDERGROUND_TEXTURE_CAP: usize = 24;
 
 pub struct SharedMapView {
     pub total_size: [f64; 2],
@@ -73,12 +77,12 @@ pub struct SharedMapView {
     pub pinned_marker_ids: HashSet<i64>,
     pub filter_active: bool,
     pub area_filter_active: bool,
-    pub markers: Vec<Marker>,
-    pub marker_index: Option<MarkerIndex>,
-    pub underground_data: UndergroundData,
+    pub markers: Arc<Vec<Marker>>,
+    pub marker_index: Option<Arc<MarkerIndex>>,
+    pub underground_data: Arc<UndergroundData>,
     pub tile_textures: LruCache<(i32, i32, i32), TextureHandle>,
-    pub underground_textures: HashMap<i64, TextureHandle>,
-    pub marker_textures: HashMap<(i64, i32, bool), TextureHandle>,
+    pub underground_textures: LruCache<i64, TextureHandle>,
+    pub marker_textures: LruCache<(i64, bool), TextureHandle>,
     pub marker_pin_aspect: f32,
     pub active_route: Option<ActiveRoute>,
     pub is_live: bool,
@@ -88,6 +92,7 @@ pub struct SharedMapView {
     pub bubble_active: bool,
     pub bubble_diameter: f32,
     pub bubble_pos: Option<[f32; 2]>,
+    pub bubble_screen_rect_px: Option<[i32; 4]>,
     pub bubble_zoom_factor: f64,
     pub commands: Vec<AppCommand>,
 
@@ -119,12 +124,14 @@ impl SharedMapView {
             pinned_marker_ids: HashSet::new(),
             filter_active: false,
             area_filter_active: false,
-            markers: Vec::new(),
+            markers: Arc::new(Vec::new()),
             marker_index: None,
-            underground_data: UndergroundData::default(),
-            tile_textures: LruCache::new(std::num::NonZeroUsize::new(800).unwrap()),
-            underground_textures: HashMap::new(),
-            marker_textures: HashMap::new(),
+            underground_data: Arc::new(UndergroundData::default()),
+            tile_textures: LruCache::new(NonZeroUsize::new(200).unwrap()),
+            underground_textures: LruCache::new(
+                NonZeroUsize::new(MAIN_UNDERGROUND_TEXTURE_CAP).unwrap(),
+            ),
+            marker_textures: LruCache::new(NonZeroUsize::new(256).unwrap()),
             marker_pin_aspect: 124.0 / 134.0,
             active_route: None,
             is_live: false,
@@ -132,6 +139,7 @@ impl SharedMapView {
             bubble_active: false,
             bubble_diameter: bubble_diameter.clamp(140.0, 360.0),
             bubble_pos,
+            bubble_screen_rect_px: None,
             bubble_zoom_factor: 1.0,
             commands: Vec::new(),
             dragging: false,
@@ -258,6 +266,7 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
         {
             let mut st = shared_clone.lock().unwrap();
             if !st.bubble_active {
+                st.bubble_screen_rect_px = None;
                 b_ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
@@ -268,6 +277,10 @@ pub fn render_bubble_viewport(ctx: &egui::Context, shared: &Arc<Mutex<SharedMapV
                     apply_win32_bubble_style_and_rgn(hwnd, target_px, (margin * ppp).round() as i32);
                     st.applied_hwnd = hwnd_val;
                     st.applied_diameter = target_px;
+                }
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                    st.bubble_screen_rect_px = Some([wr.left, wr.top, wr.right, wr.bottom]);
                 }
             }
         }
@@ -611,24 +624,30 @@ fn paint_bubble_contents(
     // Underground floor overlays
     if st.show_underground && !st.underground_data.floors.is_empty() {
         let mut pending_overlay_reqs: Vec<AppCommand> = Vec::new();
-        for fl in &st.underground_data.floors {
-            if st.underground_depth != 0 && fl.depth != st.underground_depth {
+        let floor_count = st.underground_data.floors.len();
+        for fi in 0..floor_count {
+            let (fid, f_depth, f_lx, f_ly, f_rx, f_ry) = {
+                let fl = &st.underground_data.floors[fi];
+                (fl.floor_id, fl.depth, fl.l_x, fl.l_y, fl.r_x, fl.r_y)
+            };
+            if st.underground_depth != 0 && f_depth != st.underground_depth {
                 continue;
             }
-            if fl.r_x < left || fl.l_x > right || fl.r_y < top || fl.l_y > bottom {
+            if f_rx < left || f_lx > right || f_ry < top || f_ly > bottom {
                 continue;
             }
-            if let Some(tex) = st.underground_textures.get(&fl.floor_id) {
-                let sx0 = center_ui.x + ((fl.l_x - world_center[0]) * s) as f32;
-                let sy0 = center_ui.y + ((fl.l_y - world_center[1]) * s) as f32;
-                let sx1 = center_ui.x + ((fl.r_x - world_center[0]) * s) as f32;
-                let sy1 = center_ui.y + ((fl.r_y - world_center[1]) * s) as f32;
+            if let Some(tex) = st.underground_textures.get(&fid) {
+                let sx0 = center_ui.x + ((f_lx - world_center[0]) * s) as f32;
+                let sy0 = center_ui.y + ((f_ly - world_center[1]) * s) as f32;
+                let sx1 = center_ui.x + ((f_rx - world_center[0]) * s) as f32;
+                let sy1 = center_ui.y + ((f_ry - world_center[1]) * s) as f32;
                 let ov_rect = Rect::from_min_max(Pos2::new(sx0, sy0), Pos2::new(sx1, sy1));
                 painter.image(tex.id(), ov_rect, full_uv, Color32::WHITE);
             } else {
+                let url = st.underground_data.floors[fi].overlay_url.clone();
                 pending_overlay_reqs.push(AppCommand::RequestUndergroundOverlay {
-                    floor_id: fl.floor_id,
-                    url: fl.overlay_url.clone(),
+                    floor_id: fid,
+                    url,
                 });
             }
         }
@@ -649,22 +668,25 @@ fn paint_bubble_contents(
         let mut requested_markers: HashSet<(i64, bool)> = HashSet::new();
         let mut pending_marker_reqs: Vec<AppCommand> = Vec::new();
         for idx in indices {
-            let m = &st.markers[idx];
-            if !marker_matches_underground_filter(
-                m,
-                st.show_underground,
-                st.underground_depth,
-                &st.underground_data.floor_depth_by_id,
-            ) {
+            let (m_id, m_lid, m_x, m_y, m_area, m_ug) = {
+                let m = &st.markers[idx];
+                if !marker_matches_underground_filter(
+                    m,
+                    st.show_underground,
+                    st.underground_depth,
+                    &st.underground_data.floor_depth_by_id,
+                ) {
+                    continue;
+                }
+                (m.id, m.label_id, m.x, m.y, m.area_id, m.underground)
+            };
+            if st.filter_active && !st.visible_label_ids.contains(&m_lid) {
                 continue;
             }
-            if st.filter_active && !st.visible_label_ids.contains(&m.label_id) {
+            if st.area_filter_active && !st.visible_area_ids.contains(&m_area) {
                 continue;
             }
-            if st.area_filter_active && !st.visible_area_ids.contains(&m.area_id) {
-                continue;
-            }
-            let is_pinned = st.pinned_marker_ids.contains(&m.id);
+            let is_pinned = st.pinned_marker_ids.contains(&m_id);
             if is_pinned && !st.show_pinned_markers {
                 continue;
             }
@@ -673,56 +695,41 @@ fn paint_bubble_contents(
             } else {
                 Color32::WHITE
             };
-            let dx = ((m.x - world_center[0]) * s) as f32;
-            let dy = ((m.y - world_center[1]) * s) as f32;
+            let dx = ((m_x - world_center[0]) * s) as f32;
+            let dy = ((m_y - world_center[1]) * s) as f32;
             if dx * dx + dy * dy > bubble_r * bubble_r {
                 continue;
             }
             let msx = center_ui.x + dx;
             let msy = center_ui.y + dy;
-            if let Some(tex) = st.marker_textures.get(&(m.label_id, icon_size, m.underground)) {
-                let sz = tex.resolution_vec2();
-                let tip_y = if m.underground { 1.0 } else { MARKER_PIN_TIP_Y };
+            if let Some(tex) = st.marker_textures.get(&(m_lid, m_ug)) {
+                let raw_sz = tex.resolution_vec2();
+                let scale = if raw_sz.y > 0.0 {
+                    icon_size as f32 / raw_sz.y
+                } else {
+                    1.0
+                };
+                let sz = raw_sz * scale;
+                let tip_y = if m_ug { 1.0 } else { MARKER_PIN_TIP_Y };
                 let m_rect = Rect::from_min_size(
                     Pos2::new(msx - sz.x * 0.5, msy - sz.y * tip_y),
                     sz,
                 );
                 painter.image(tex.id(), m_rect, full_uv, marker_tint);
             } else {
-                if requested_markers.insert((m.label_id, m.underground)) {
+                if requested_markers.insert((m_lid, m_ug)) {
                     pending_marker_reqs.push(AppCommand::RequestMarkerTexture {
-                        label_id: m.label_id,
-                        icon_size,
-                        underground: m.underground,
+                        label_id: m_lid,
+                        underground: m_ug,
                     });
                     had_missing = true;
                 }
-                if let Some((_, tex)) = st
-                    .marker_textures
-                    .iter()
-                    .find(|(&(lid, _, ug), _)| lid == m.label_id && ug == m.underground)
-                {
-                    let raw_sz = tex.resolution_vec2();
-                    let scale = if raw_sz.y > 0.0 {
-                        icon_size as f32 / raw_sz.y
-                    } else {
-                        1.0
-                    };
-                    let sz = raw_sz * scale;
-                    let tip_y = if m.underground { 1.0 } else { MARKER_PIN_TIP_Y };
-                    let m_rect = Rect::from_min_size(
-                        Pos2::new(msx - sz.x * 0.5, msy - sz.y * tip_y),
-                        sz,
-                    );
-                    painter.image(tex.id(), m_rect, full_uv, marker_tint);
-                } else {
-                    let pin_w = (icon_size as f32 * st.marker_pin_aspect).round().max(1.0);
-                    painter.circle_filled(
-                        Pos2::new(msx, msy - icon_size as f32 * 0.5),
-                        pin_w * 0.35,
-                        Color32::from_rgba_unmultiplied(56, 189, 248, if is_pinned { 95 } else { 255 }),
-                    );
-                }
+                let pin_w = (icon_size as f32 * st.marker_pin_aspect).round().max(1.0);
+                painter.circle_filled(
+                    Pos2::new(msx, msy - icon_size as f32 * 0.5),
+                    pin_w * 0.35,
+                    Color32::from_rgba_unmultiplied(56, 189, 248, if is_pinned { 95 } else { 255 }),
+                );
             }
             drawn_markers += 1;
             if drawn_markers >= 350 {

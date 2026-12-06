@@ -45,6 +45,7 @@ use image::{imageops::FilterType, Rgba, RgbaImage};
 use lru::LruCache;
 use opencv::prelude::MatTraitConst;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -200,6 +201,32 @@ enum PointDetailEvent {
         url: String,
         result: Result<ColorImage, String>,
     },
+}
+
+struct SidebarStatsCache {
+    dirty: bool,
+    route_dirty: bool,
+    visible_markers_count: usize,
+    selected_labels_count: usize,
+    total_labels_count: usize,
+    route_eligible_by_label: HashMap<i64, usize>,
+    route_available_teleports: usize,
+    route_available_statues: usize,
+}
+
+impl Default for SidebarStatsCache {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            route_dirty: true,
+            visible_markers_count: 0,
+            selected_labels_count: 0,
+            total_labels_count: 0,
+            route_eligible_by_label: HashMap::new(),
+            route_available_teleports: 0,
+            route_available_statues: 0,
+        }
+    }
 }
 
 fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> [u8; 3] {
@@ -396,7 +423,7 @@ pub struct TeyvatMapApp {
     show_markers: bool,
     show_underground: bool,
     underground_depth: u8,
-    underground_data: UndergroundData,
+    underground_data: Arc<UndergroundData>,
     auto_layer_pending: Option<(Option<(i64, u8)>, u8)>,
     show_anchors: bool,
     show_pinned_markers: bool,
@@ -416,8 +443,9 @@ pub struct TeyvatMapApp {
     point_detail_tx: Sender<PointDetailEvent>,
     point_detail_rx: Receiver<PointDetailEvent>,
 
-    markers: Vec<Marker>,
-    marker_index: Option<MarkerIndex>,
+    markers: Arc<Vec<Marker>>,
+    marker_index: Option<Arc<MarkerIndex>>,
+    sidebar_stats: SidebarStatsCache,
     label_map: HashMap<i64, LabelInfo>,
     visible_label_ids: HashSet<i64>,
     all_marker_label_ids: HashSet<i64>,
@@ -547,7 +575,7 @@ impl TeyvatMapApp {
             crossbeam_channel::unbounded::<(i64, ColorImage, RgbaImage)>();
         let (point_detail_tx, point_detail_rx) =
             crossbeam_channel::unbounded::<PointDetailEvent>();
-        let assets = AssetWorkerPool::start(cc.egui_ctx.clone(), 6);
+        let assets = AssetWorkerPool::start(cc.egui_ctx.clone(), 3);
 
         // Spawn startup background tasks
         {
@@ -614,7 +642,7 @@ impl TeyvatMapApp {
             show_markers: settings.show_markers,
             show_underground: settings.show_underground,
             underground_depth: settings.underground_depth,
-            underground_data: UndergroundData::default(),
+            underground_data: Arc::new(UndergroundData::default()),
             auto_layer_pending: None,
             show_anchors: settings.show_anchors,
             show_pinned_markers: settings.show_pinned_markers,
@@ -655,13 +683,14 @@ impl TeyvatMapApp {
             point_info_cache: HashMap::new(),
             point_info_loading: HashSet::new(),
             point_info_errors: HashMap::new(),
-            point_image_textures: LruCache::new(std::num::NonZeroUsize::new(48).unwrap()),
+            point_image_textures: LruCache::new(NonZeroUsize::new(12).unwrap()),
             point_image_loading: HashSet::new(),
             point_image_errors: HashMap::new(),
             point_detail_tx,
             point_detail_rx,
-            markers: Vec::new(),
+            markers: Arc::new(Vec::new()),
             marker_index: None,
+            sidebar_stats: SidebarStatsCache::default(),
             label_map: HashMap::new(),
             visible_label_ids: HashSet::new(),
             all_marker_label_ids: HashSet::new(),
@@ -843,7 +872,8 @@ impl TeyvatMapApp {
                     let _ = &mut meta;
                 }
                 StartupEvent::Spots(Ok((markers, labels))) => {
-                    self.markers = markers;
+                    let markers_arc = Arc::new(markers);
+                    self.markers = Arc::clone(&markers_arc);
                     self.label_map = labels;
                     self.spots_loaded = true;
                     self.all_marker_label_ids = self.markers.iter().map(|m| m.label_id).collect();
@@ -859,7 +889,7 @@ impl TeyvatMapApp {
                     self.route_label_ids
                         .retain(|lid| self.all_marker_label_ids.contains(lid));
                     let mut area_counts: HashMap<i64, usize> = HashMap::new();
-                    for m in &self.markers {
+                    for m in self.markers.iter() {
                         *area_counts.entry(m.area_id).or_default() += 1;
                     }
                     self.all_area_ids = area_counts.keys().copied().collect();
@@ -886,8 +916,8 @@ impl TeyvatMapApp {
                     {
                         self.apply_auto_origin();
                     }
-                    let idx = MarkerIndex::new(&self.markers, 500.0);
-                    self.marker_index = Some(MarkerIndex::new(&self.markers, 500.0));
+                    let idx = Arc::new(MarkerIndex::new(&self.markers, 500.0));
+                    self.marker_index = Some(Arc::clone(&idx));
                     if let Some(sel_id) = self.selected_marker_id {
                         self.selected_marker_idx = self.markers.iter().position(|m| m.id == sel_id);
                         if self.selected_marker_idx.is_none() {
@@ -896,8 +926,10 @@ impl TeyvatMapApp {
                         }
                     }
                     self.rebuild_filter_groups();
+                    self.sidebar_stats.dirty = true;
+                    self.sidebar_stats.route_dirty = true;
 
-                    // Offload local icon decoding & downscaling (max 64px) to a background thread
+                    // Offload local icon decoding & downscaling (max 36px) to a background thread
                     let mut to_preload: Vec<(i64, PathBuf)> = self
                         .label_map
                         .iter()
@@ -916,7 +948,7 @@ impl TeyvatMapApp {
                             let mut sent = 0usize;
                             for (lid, path) in to_preload {
                                 if let Some((small_ci, small_rgba)) =
-                                    load_downscaled_icon_from_path(&path, 64)
+                                    load_downscaled_icon_from_path(&path, 36)
                                 {
                                     if tx.send((lid, small_ci, small_rgba)).is_err() {
                                         break;
@@ -932,7 +964,7 @@ impl TeyvatMapApp {
                     }
 
                     if let Ok(mut st) = self.shared.lock() {
-                        st.markers = self.markers.clone();
+                        st.markers = markers_arc;
                         st.marker_index = Some(idx);
                         st.visible_label_ids = self.visible_label_ids.clone();
                         st.visible_area_ids = self.visible_area_ids.clone();
@@ -974,9 +1006,11 @@ impl TeyvatMapApp {
                     }
                 }
                 StartupEvent::UndergroundData(ug) => {
-                    self.underground_data = ug.clone();
+                    let ug_arc = Arc::new(ug);
+                    self.underground_data = Arc::clone(&ug_arc);
+                    self.sidebar_stats.route_dirty = true;
                     if let Ok(mut st) = self.shared.lock() {
-                        st.underground_data = ug;
+                        st.underground_data = ug_arc;
                     }
                     self.sync_locator_underground();
                 }
@@ -1091,7 +1125,7 @@ impl TeyvatMapApp {
                 } => {
                     self.assets.pending_icons.remove(&label_id);
                     if let Some(ci) = image {
-                        let (small_ci, small_rgba) = downscale_icon_ci(&ci, 64);
+                        let (small_ci, small_rgba) = downscale_icon_ci(&ci, 36);
                         self.sidebar_icon_textures.insert(
                             label_id,
                             ctx.load_texture(
@@ -1105,7 +1139,8 @@ impl TeyvatMapApp {
                             info.local_file = Some(save_path);
                         }
                         if let Ok(mut st) = self.shared.lock() {
-                            st.marker_textures.retain(|&(lid, _, _), _| lid != label_id);
+                            st.marker_textures.pop(&(label_id, false));
+                            st.marker_textures.pop(&(label_id, true));
                         }
                         tiles_updated = true;
                     } else {
@@ -1121,7 +1156,7 @@ impl TeyvatMapApp {
                             TextureOptions::LINEAR,
                         );
                         if let Ok(mut st) = self.shared.lock() {
-                            st.underground_textures.insert(floor_id, tex);
+                            st.underground_textures.put(floor_id, tex);
                         }
                         tiles_updated = true;
                     } else {
@@ -1148,10 +1183,11 @@ impl TeyvatMapApp {
             preloaded_this_frame += 1;
         }
         if !preloaded_label_ids.is_empty() {
-            let invalidated: HashSet<i64> = preloaded_label_ids.into_iter().collect();
             if let Ok(mut st) = self.shared.lock() {
-                st.marker_textures
-                    .retain(|&(lid, _, _), _| !invalidated.contains(&lid));
+                for lid in preloaded_label_ids {
+                    st.marker_textures.pop(&(lid, false));
+                    st.marker_textures.pop(&(lid, true));
+                }
             }
             tiles_updated = true;
             if preloaded_this_frame == MAX_PRELOAD_ICONS_PER_FRAME {
@@ -1254,11 +1290,10 @@ impl TeyvatMapApp {
                 }
                 AppCommand::RequestMarkerTexture {
                     label_id,
-                    icon_size,
                     underground,
                 } => {
                     if self
-                        .ensure_marker_texture(ctx, label_id, icon_size, underground)
+                        .ensure_marker_texture(ctx, label_id, underground)
                         .is_some()
                         && self.shared.lock().map(|g| g.bubble_active).unwrap_or(false)
                     {
@@ -1330,7 +1365,8 @@ impl TeyvatMapApp {
         }
     }
 
-    fn sync_pinned_to_shared(&self, ctx: &egui::Context) {
+    fn sync_pinned_to_shared(&mut self, ctx: &egui::Context) {
+        self.sidebar_stats.route_dirty = true;
         let mut repaint_bubble = false;
         if let Ok(mut st) = self.shared.lock() {
             st.show_pinned_markers = self.show_pinned_markers;
@@ -1617,7 +1653,7 @@ impl TeyvatMapApp {
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for m in &self.markers {
+        for m in self.markers.iter() {
             min_x = min_x.min(m.x);
             min_y = min_y.min(m.y);
             max_x = max_x.max(m.x);
@@ -1639,6 +1675,8 @@ impl TeyvatMapApp {
     }
 
     fn sync_visible_areas(&mut self, ctx: &egui::Context) {
+        self.sidebar_stats.dirty = true;
+        self.sidebar_stats.route_dirty = true;
         if let Ok(mut st) = self.shared.lock() {
             st.visible_area_ids = self.visible_area_ids.clone();
         }
@@ -1648,7 +1686,7 @@ impl TeyvatMapApp {
 
     fn rebuild_filter_groups(&mut self) {
         let mut counts: HashMap<i64, usize> = HashMap::new();
-        for m in &self.markers {
+        for m in self.markers.iter() {
             if self.visible_area_ids.contains(&m.area_id) {
                 *counts.entry(m.label_id).or_default() += 1;
             }
@@ -1772,7 +1810,7 @@ impl TeyvatMapApp {
                         let has_tex = self
                             .shared
                             .lock()
-                            .map(|st| st.underground_textures.contains_key(&fid))
+                            .map(|st| st.underground_textures.contains(&fid))
                             .unwrap_or(false);
                         if !has_tex {
                             if let Some(fl) = self
@@ -1809,6 +1847,7 @@ impl TeyvatMapApp {
             false
         };
         if layer_switched {
+            self.sidebar_stats.route_dirty = true;
             ctx.request_repaint();
             ctx.request_repaint_of(bubble_viewport_id());
         }
@@ -1836,6 +1875,9 @@ impl TeyvatMapApp {
         self.scan_hz = clamped.clamp(MIN_SCAN_HZ, MAX_SCAN_HZ);
         self.scan_hz_bits
             .store(self.scan_hz.to_bits(), Ordering::Relaxed);
+        if let Some(ref tracker) = self.live_tracker {
+            tracker.notify_hz_changed();
+        }
         if let Ok(mut st) = self.shared.lock() {
             st.scan_hz = self.scan_hz;
         }
@@ -1857,6 +1899,7 @@ impl TeyvatMapApp {
         };
         self.live_tracker = Some(LiveTracker::start(
             loc,
+            self.shared.clone(),
             self.scan_hz_bits.clone(),
             self.live_tx.clone(),
             ctx.clone(),
@@ -2005,6 +2048,10 @@ impl TeyvatMapApp {
             st.show_markers = self.show_markers;
             st.show_underground = self.show_underground;
             st.is_live = self.live_tracker.is_some();
+            st.tile_textures.resize(NonZeroUsize::new(64).unwrap());
+            st.underground_textures.resize(
+                NonZeroUsize::new(crate::bubble::BUBBLE_UNDERGROUND_TEXTURE_CAP).unwrap(),
+            );
         }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -2016,6 +2063,11 @@ impl TeyvatMapApp {
         self.pending_bring_to_front = 2;
         if let Ok(mut st) = self.shared.lock() {
             st.bubble_active = false;
+            st.bubble_screen_rect_px = None;
+            st.tile_textures.resize(NonZeroUsize::new(200).unwrap());
+            st.underground_textures.resize(
+                NonZeroUsize::new(crate::bubble::MAIN_UNDERGROUND_TEXTURE_CAP).unwrap(),
+            );
         }
         ctx.send_viewport_cmd_to(bubble_viewport_id(), ViewportCommand::Close);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -2050,11 +2102,10 @@ impl TeyvatMapApp {
         &mut self,
         ctx: &egui::Context,
         label_id: i64,
-        icon_size: i32,
         underground: bool,
     ) -> Option<TextureHandle> {
-        let key = (label_id, icon_size, underground);
-        if let Ok(st) = self.shared.lock() {
+        let key = (label_id, underground);
+        if let Ok(mut st) = self.shared.lock() {
             if let Some(tex) = st.marker_textures.get(&key) {
                 return Some(tex.clone());
             }
@@ -2078,14 +2129,14 @@ impl TeyvatMapApp {
             &self.pin_rgba
         };
         let icon_opt = self.icon_rgba_cache.get(&label_id);
-        let ci = compose_marker_rgba(pin, icon_opt, label_id, icon_size, underground);
+        let ci = compose_marker_rgba(pin, icon_opt, label_id, 64, underground);
         let tex = ctx.load_texture(
-            format!("mk_{label_id}_{icon_size}_{underground}"),
+            format!("mk_{label_id}_{underground}"),
             ci,
             TextureOptions::LINEAR,
         );
         if let Ok(mut st) = self.shared.lock() {
-            st.marker_textures.insert(key, tex.clone());
+            st.marker_textures.put(key, tex.clone());
         }
         Some(tex)
     }
@@ -2110,24 +2161,31 @@ impl TeyvatMapApp {
         };
         let player_pos = self.shared.lock().ok().and_then(|s| s.player_pos);
         let has_player = player_pos.is_some();
-        let visible_markers_count: usize = self
-            .markers
-            .iter()
-            .filter(|m| {
-                self.visible_label_ids.contains(&m.label_id)
-                    && self.visible_area_ids.contains(&m.area_id)
-            })
-            .count();
-        let selected_labels_count = self
-            .filter_groups
-            .iter()
-            .flat_map(|g| g.items.iter())
-            .filter(|it| self.visible_label_ids.contains(&it.label_id))
-            .count();
-        let total_labels_count: usize = self.filter_groups.iter().map(|g| g.items.len()).sum();
+        if self.sidebar_stats.dirty {
+            self.sidebar_stats.visible_markers_count = self
+                .markers
+                .iter()
+                .filter(|m| {
+                    self.visible_label_ids.contains(&m.label_id)
+                        && self.visible_area_ids.contains(&m.area_id)
+                })
+                .count();
+            self.sidebar_stats.selected_labels_count = self
+                .filter_groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .filter(|it| self.visible_label_ids.contains(&it.label_id))
+                .count();
+            self.sidebar_stats.total_labels_count =
+                self.filter_groups.iter().map(|g| g.items.len()).sum();
+            self.sidebar_stats.dirty = false;
+        }
+        let visible_markers_count = self.sidebar_stats.visible_markers_count;
+        let selected_labels_count = self.sidebar_stats.selected_labels_count;
+        let total_labels_count = self.sidebar_stats.total_labels_count;
 
-        let route_eligible_by_label = if self.sidebar_tab == SidebarTab::Route {
-            count_visible_unpinned_by_label(
+        if self.sidebar_tab == SidebarTab::Route && self.sidebar_stats.route_dirty {
+            self.sidebar_stats.route_eligible_by_label = count_visible_unpinned_by_label(
                 &self.markers,
                 self.show_markers,
                 &self.visible_label_ids,
@@ -2136,27 +2194,25 @@ impl TeyvatMapApp {
                 self.show_underground,
                 self.underground_depth,
                 &self.underground_data.floor_depth_by_id,
-            )
-        } else {
-            HashMap::new()
-        };
+            );
+            let (tp, st) = count_route_teleports(
+                &self.markers,
+                &self.visible_area_ids,
+                self.show_underground,
+                self.underground_depth,
+                &self.underground_data.floor_depth_by_id,
+            );
+            self.sidebar_stats.route_available_teleports = tp;
+            self.sidebar_stats.route_available_statues = st;
+            self.sidebar_stats.route_dirty = false;
+        }
         let route_eligible_total: usize = self
             .route_label_ids
             .iter()
-            .filter_map(|lid| route_eligible_by_label.get(lid))
+            .filter_map(|lid| self.sidebar_stats.route_eligible_by_label.get(lid))
             .sum();
-        let (route_available_teleports, route_available_statues) =
-            if self.sidebar_tab == SidebarTab::Route {
-                count_route_teleports(
-                    &self.markers,
-                    &self.visible_area_ids,
-                    self.show_underground,
-                    self.underground_depth,
-                    &self.underground_data.floor_depth_by_id,
-                )
-            } else {
-                (0, 0)
-            };
+        let route_available_teleports = self.sidebar_stats.route_available_teleports;
+        let route_available_statues = self.sidebar_stats.route_available_statues;
         let active_route_summary = self.active_route.as_ref().map(|route| {
             let next = route.next_target(&self.pinned_marker_ids);
             let (next_order, next_label_name, next_is_teleport) = match next {
@@ -2219,7 +2275,7 @@ impl TeyvatMapApp {
                 route_teleport_cost: self.route_teleport_cost,
                 route_available_teleports,
                 route_available_statues,
-                route_eligible_by_label: &route_eligible_by_label,
+                route_eligible_by_label: &self.sidebar_stats.route_eligible_by_label,
                 route_eligible_total,
                 active_route: active_route_summary,
                 route_notice: self.route_notice.as_deref(),
@@ -2284,6 +2340,8 @@ impl TeyvatMapApp {
                 }
                 SidebarAction::ShowAllLabels => {
                     self.visible_label_ids = self.all_marker_label_ids.clone();
+                    self.sidebar_stats.dirty = true;
+                    self.sidebar_stats.route_dirty = true;
                     if let Ok(mut st) = self.shared.lock() {
                         st.visible_label_ids = self.visible_label_ids.clone();
                     }
@@ -2291,6 +2349,8 @@ impl TeyvatMapApp {
                 }
                 SidebarAction::HideAllLabels => {
                     self.visible_label_ids.clear();
+                    self.sidebar_stats.dirty = true;
+                    self.sidebar_stats.route_dirty = true;
                     if let Ok(mut st) = self.shared.lock() {
                         st.visible_label_ids.clear();
                     }
@@ -2300,6 +2360,8 @@ impl TeyvatMapApp {
                     if !self.visible_label_ids.remove(&lid) {
                         self.visible_label_ids.insert(lid);
                     }
+                    self.sidebar_stats.dirty = true;
+                    self.sidebar_stats.route_dirty = true;
                     if let Ok(mut st) = self.shared.lock() {
                         st.visible_label_ids = self.visible_label_ids.clone();
                     }
@@ -2320,6 +2382,8 @@ impl TeyvatMapApp {
                                 self.visible_label_ids.insert(it.label_id);
                             }
                         }
+                        self.sidebar_stats.dirty = true;
+                        self.sidebar_stats.route_dirty = true;
                         if let Ok(mut st) = self.shared.lock() {
                             st.visible_label_ids = self.visible_label_ids.clone();
                         }
@@ -2553,10 +2617,14 @@ impl TeyvatMapApp {
                         }
                     }
                     if save_needed {
+                        self.sidebar_stats.route_dirty = true;
                         if let Ok(mut st) = self.shared.lock() {
                             st.show_markers = self.show_markers;
                             st.show_underground = self.show_underground;
                             st.underground_depth = self.underground_depth;
+                            if !self.show_underground {
+                                st.underground_textures.clear();
+                            }
                         }
                         self.save_current_settings(ctx);
                     }
@@ -2634,71 +2702,73 @@ impl TeyvatMapApp {
                 };
 
                 if count <= 600 {
-                    for tx in tx_min..=tx_max {
-                        for ty in ty_min..=ty_max {
-                            let tile_mx = tx as f64 * tile_map_size - ox;
-                            let tile_my = ty as f64 * tile_map_size - oy;
-                            let sx = rect.left() + ((tile_mx - left) * s) as f32;
-                            let sy = rect.top() + ((tile_my - top) * s) as f32;
-                            let tile_rect =
-                                Rect::from_min_size(Pos2::new(sx, sy), Vec2::splat(draw_size + 0.75));
+                    let mut missing_tile_reqs: Vec<(i32, i32, i32)> = Vec::new();
+                    if let Ok(mut st) = self.shared.lock() {
+                        for tx in tx_min..=tx_max {
+                            for ty in ty_min..=ty_max {
+                                let tile_mx = tx as f64 * tile_map_size - ox;
+                                let tile_my = ty as f64 * tile_map_size - oy;
+                                let sx = rect.left() + ((tile_mx - left) * s) as f32;
+                                let sy = rect.top() + ((tile_my - top) * s) as f32;
+                                let tile_rect = Rect::from_min_size(
+                                    Pos2::new(sx, sy),
+                                    Vec2::splat(draw_size + 0.75),
+                                );
 
-                            let direct = self
-                                .shared
-                                .lock()
-                                .ok()
-                                .and_then(|mut st| st.tile_textures.get(&(tx, ty, tz)).cloned());
-                            if let Some(tex) = direct {
-                                painter.image(tex.id(), tile_rect, full_uv, tile_tint);
-                                drawn += 1;
-                            } else {
-                                let fb = self.shared.lock().ok().and_then(|mut st| {
-                                    st.load_tile_fallback(tx, ty, tz)
-                                        .map(|(tex, uv)| (tex.id(), uv))
-                                });
-                                if let Some((tex_id, uv)) = fb {
-                                    painter.image(tex_id, tile_rect, uv, tile_tint);
+                                if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)) {
+                                    painter.image(tex.id(), tile_rect, full_uv, tile_tint);
                                     drawn += 1;
                                 } else {
-                                    painter.rect_filled(
-                                        tile_rect,
-                                        CornerRadius::ZERO,
-                                        theme::BG_PANEL,
-                                    );
-                                    missing += 1;
+                                    let fb = st
+                                        .load_tile_fallback(tx, ty, tz)
+                                        .map(|(tex, uv)| (tex.id(), uv));
+                                    if let Some((tex_id, uv)) = fb {
+                                        painter.image(tex_id, tile_rect, uv, tile_tint);
+                                        drawn += 1;
+                                    } else {
+                                        painter.rect_filled(
+                                            tile_rect,
+                                            CornerRadius::ZERO,
+                                            theme::BG_PANEL,
+                                        );
+                                        missing += 1;
+                                    }
+                                    missing_tile_reqs.push((tx, ty, tz));
                                 }
-                                self.assets.request_tile(tx, ty, tz, &tile_base);
                             }
                         }
+                    }
+                    for (tx, ty, tz) in missing_tile_reqs {
+                        self.assets.request_tile(tx, ty, tz, &tile_base);
                     }
                 }
 
                 // Render underground floor overlays
                 if self.show_underground && !self.underground_data.floors.is_empty() {
-                    for fl in &self.underground_data.floors {
-                        if self.underground_depth != 0 && fl.depth != self.underground_depth {
-                            continue;
+                    let mut missing_ov_reqs: Vec<(i64, String)> = Vec::new();
+                    if let Ok(mut st) = self.shared.lock() {
+                        for fl in &self.underground_data.floors {
+                            if self.underground_depth != 0 && fl.depth != self.underground_depth {
+                                continue;
+                            }
+                            if fl.r_x < left || fl.l_x > right || fl.r_y < top || fl.l_y > bottom {
+                                continue;
+                            }
+                            if let Some(tex) = st.underground_textures.get(&fl.floor_id) {
+                                let sx0 = rect.left() + ((fl.l_x - left) * s) as f32;
+                                let sy0 = rect.top() + ((fl.l_y - top) * s) as f32;
+                                let sx1 = rect.left() + ((fl.r_x - left) * s) as f32;
+                                let sy1 = rect.top() + ((fl.r_y - top) * s) as f32;
+                                let ov_rect =
+                                    Rect::from_min_max(Pos2::new(sx0, sy0), Pos2::new(sx1, sy1));
+                                painter.image(tex.id(), ov_rect, full_uv, Color32::WHITE);
+                            } else {
+                                missing_ov_reqs.push((fl.floor_id, fl.overlay_url.clone()));
+                            }
                         }
-                        if fl.r_x < left || fl.l_x > right || fl.r_y < top || fl.l_y > bottom {
-                            continue;
-                        }
-                        let ov_tex = self
-                            .shared
-                            .lock()
-                            .ok()
-                            .and_then(|st| st.underground_textures.get(&fl.floor_id).cloned());
-                        if let Some(tex) = ov_tex {
-                            let sx0 = rect.left() + ((fl.l_x - left) * s) as f32;
-                            let sy0 = rect.top() + ((fl.l_y - top) * s) as f32;
-                            let sx1 = rect.left() + ((fl.r_x - left) * s) as f32;
-                            let sy1 = rect.top() + ((fl.r_y - top) * s) as f32;
-                            let ov_rect =
-                                Rect::from_min_max(Pos2::new(sx0, sy0), Pos2::new(sx1, sy1));
-                            painter.image(tex.id(), ov_rect, full_uv, Color32::WHITE);
-                        } else {
-                            self.assets
-                                .request_underground_overlay(fl.floor_id, &fl.overlay_url);
-                        }
+                    }
+                    for (fid, url) in missing_ov_reqs {
+                        self.assets.request_underground_overlay(fid, &url);
                     }
                 }
 
@@ -2791,13 +2861,21 @@ impl TeyvatMapApp {
                             && sy >= rect.top() - 80.0
                             && sy <= rect.bottom() + 40.0;
                         let tex = if should_render_markers && in_render_bounds {
-                            self.ensure_marker_texture(ctx, lid, icon_sz_i, ug)
+                            self.ensure_marker_texture(ctx, lid, ug)
                         } else {
                             None
                         };
                         let marker_size = tex
                             .as_ref()
-                            .map(TextureHandle::resolution_vec2)
+                            .map(|t| {
+                                let raw_sz = t.resolution_vec2();
+                                let scale = if raw_sz.y > 0.0 {
+                                    icon_sz_i as f32 / raw_sz.y
+                                } else {
+                                    1.0
+                                };
+                                raw_sz * scale
+                            })
                             .unwrap_or_else(|| {
                                 let pin = if ug {
                                     self.underground_rgba.as_ref().unwrap_or(&self.pin_rgba)
@@ -2840,11 +2918,10 @@ impl TeyvatMapApp {
                             Color32::WHITE
                         };
                         if let Some(tex) = tex {
-                            let sz = tex.resolution_vec2();
                             let tip_y = if ug { 1.0 } else { MARKER_PIN_TIP_Y };
                             let m_rect = Rect::from_min_size(
-                                Pos2::new(sx - sz.x * 0.5, sy - sz.y * tip_y),
-                                sz,
+                                Pos2::new(sx - marker_size.x * 0.5, sy - marker_size.y * tip_y),
+                                marker_size,
                             );
                             painter.image(tex.id(), m_rect, full_uv, marker_tint);
                         }
@@ -3018,11 +3095,12 @@ impl TeyvatMapApp {
                             .map(|i| i.name.as_str())
                             .unwrap_or("Không rõ");
                         let region_name = area_name(m.area_id);
+                        let floor_fallback = m.floor_id_num.map(|n| n.to_string());
                         let floor_display = m
                             .floor_id_num
                             .and_then(|fid| self.underground_data.floor_name_by_id.get(&fid))
                             .map(String::as_str)
-                            .or(m.floor_id.as_deref());
+                            .or(floor_fallback.as_deref());
                         draw_genshin_tooltip(
                             &painter,
                             rect,
@@ -3067,11 +3145,12 @@ impl TeyvatMapApp {
                             .as_deref()
                             .and_then(|u| self.point_image_errors.get(u).map(String::as_str));
 
+                        let floor_fallback = m.floor_id_num.map(|n| n.to_string());
                         let floor_display = m
                             .floor_id_num
                             .and_then(|fid| self.underground_data.floor_name_by_id.get(&fid))
                             .map(String::as_str)
-                            .or(m.floor_id.as_deref());
+                            .or(floor_fallback.as_deref());
                         let popup_out = draw_marker_detail_popup(
                             ui,
                             &MarkerDetailState {
@@ -3169,6 +3248,7 @@ impl TeyvatMapApp {
                         }
                         OverlayAction::ToggleMarkers => {
                             self.show_markers = !self.show_markers;
+                            self.sidebar_stats.route_dirty = true;
                             if let Ok(mut st) = self.shared.lock() {
                                 st.show_markers = self.show_markers;
                             }
@@ -3176,13 +3256,18 @@ impl TeyvatMapApp {
                         }
                         OverlayAction::ToggleUnderground => {
                             self.show_underground = !self.show_underground;
+                            self.sidebar_stats.route_dirty = true;
                             if let Ok(mut st) = self.shared.lock() {
                                 st.show_underground = self.show_underground;
+                                if !self.show_underground {
+                                    st.underground_textures.clear();
+                                }
                             }
                             self.save_current_settings(ctx);
                         }
                         OverlayAction::SetUndergroundDepth(depth) => {
                             self.underground_depth = depth;
+                            self.sidebar_stats.route_dirty = true;
                             if let Ok(mut st) = self.shared.lock() {
                                 st.underground_depth = depth;
                             }
@@ -3292,10 +3377,9 @@ impl eframe::App for TeyvatMapApp {
             self.draw_sidebar(ui);
             self.draw_map_canvas(ui);
         }
-        render_bubble_viewport(ui.ctx(), &self.shared);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(mut tracker) = self.live_tracker.take() {
             tracker.stop();
         }
@@ -3411,6 +3495,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             last_z0: (19586.7 + 40.0, 11167.0 - 30.0),
             last_scale_z1: 0.833,
             last_crop_gray: None,
+            last_crop_small: None,
             last_anchor_ts: Instant::now(),
             odometry_streak: 0,
             lost_frames: 0,
@@ -3518,6 +3603,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
                 last_z0: (9874.0, 12980.0),
                 last_scale_z1: 0.28,
                 last_crop_gray: Some(ex_n.crop_gray),
+                last_crop_small: None,
                 last_anchor_ts: Instant::now(),
                 odometry_streak: 0,
                 lost_frames: 0,
@@ -3594,7 +3680,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
     }
 
     // 4b. Underground Case 1 (Global SIFT+FLANN) & Case 2 (Local Cave Entry / Floor Switch)
-    let ug_cases: [(&str, i64, u8, f64, f64); 3] = [
+    let ug_cases: [(&str, i64, u8, f64, f64); 5] = [
         (
             r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 12.49.56.14.png",
             332,
@@ -3615,6 +3701,20 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             4,
             -6916.9,
             -5903.6,
+        ),
+        (
+            r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 15.09.46.97.png",
+            78,
+            1,
+            -4942.0,
+            -1468.0,
+        ),
+        (
+            r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 15.10.06.81.png",
+            78,
+            1,
+            -5227.0,
+            -458.5,
         ),
     ];
     for (path_str, exp_fid, exp_depth, exp_mx, exp_my) in ug_cases {
@@ -3659,6 +3759,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             last_z0: (seed_xz0, seed_yz0),
             last_scale_z1: 0.416,
             last_crop_gray: None,
+            last_crop_small: None,
             last_anchor_ts: Instant::now(),
             odometry_streak: 0,
             lost_frames: 0,
@@ -3696,6 +3797,7 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             last_z0: (seed_xz0, seed_yz0),
             last_scale_z1: 0.416,
             last_crop_gray: None,
+            last_crop_small: None,
             last_anchor_ts: Instant::now(),
             odometry_streak: 0,
             lost_frames: 0,

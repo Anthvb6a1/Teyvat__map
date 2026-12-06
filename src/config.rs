@@ -25,6 +25,63 @@ pub const APPSAMPLE_Z15_SCALE_X: f64 = 0.49981408;
 pub const APPSAMPLE_Z15_SCALE_Y: f64 = 0.49977256;
 pub const APPSAMPLE_ORIGIN_MX: f64 = -6087.4400;
 pub const APPSAMPLE_ORIGIN_MY: f64 = 2320.8329;
+struct RegionOffset {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    dx: f64,
+    dy: f64,
+}
+
+// AppSample v72-rc1 pulls outlying island regions closer to the mainland than HoYoLab coordinates.
+pub const APPSAMPLE_INAZUMA_OFFSET_X: f64 = -2202.9;
+pub const APPSAMPLE_INAZUMA_OFFSET_Y: f64 = 0.6;
+pub const APPSAMPLE_EASYBREEZE_OFFSET_X: f64 = 2000.7;
+pub const APPSAMPLE_EASYBREEZE_OFFSET_Y: f64 = 0.1;
+
+const APPSAMPLE_REGION_OFFSETS: &[RegionOffset] = &[
+    // Inazuma (Watatsumi, Yashiori, Kannazuka, Narukami, Seirai, Tsurumi)
+    RegionOffset {
+        min_x: -1200.0,
+        max_x: 5500.0,
+        min_y: 3600.0,
+        max_y: 10500.0,
+        dx: APPSAMPLE_INAZUMA_OFFSET_X,
+        dy: APPSAMPLE_INAZUMA_OFFSET_Y,
+    },
+    // Khu Nghỉ Dưỡng Nhàn Nhã (Easybreeze Holiday Resort, Natlan 5.8)
+    RegionOffset {
+        min_x: -17500.0,
+        max_x: -13200.0,
+        min_y: -500.0,
+        max_y: 3500.0,
+        dx: APPSAMPLE_EASYBREEZE_OFFSET_X,
+        dy: APPSAMPLE_EASYBREEZE_OFFSET_Y,
+    },
+];
+
+#[inline]
+fn region_offset_for_hoyolab_xy(x: f64, y: f64) -> (f64, f64) {
+    for r in APPSAMPLE_REGION_OFFSETS {
+        if (r.min_x..=r.max_x).contains(&x) && (r.min_y..=r.max_y).contains(&y) {
+            return (r.dx, r.dy);
+        }
+    }
+    (0.0, 0.0)
+}
+
+#[inline]
+pub fn hoyolab_xy_to_display_xy(xy: [f64; 2]) -> [f64; 2] {
+    let (dx, dy) = region_offset_for_hoyolab_xy(xy[0], xy[1]);
+    [xy[0] + dx, xy[1] + dy]
+}
+
+#[inline]
+pub fn hoyolab_box_to_display_box(l_x: f64, l_y: f64, r_x: f64, r_y: f64) -> (f64, f64, f64, f64) {
+    let (dx, dy) = region_offset_for_hoyolab_xy((l_x + r_x) * 0.5, (l_y + r_y) * 0.5);
+    (l_x + dx, l_y + dy, r_x + dx, r_y + dy)
+}
 pub const UNDERGROUND_MARKER_URL: &str =
     "https://webstatic.hoyoverse.com/upload/static-resource/2022/12/29/65eebf6b7a8b5f4a86302f4c0ac9deca_5775722703419134293.png";
 
@@ -212,6 +269,14 @@ pub fn underground_marker_path() -> PathBuf {
 
 pub fn user_settings_path() -> PathBuf {
     cache_root().join("user_settings.json")
+}
+
+pub fn hoyolab_auth_path() -> PathBuf {
+    cache_root().join("hoyolab_auth.json")
+}
+
+pub fn hoyomap_marks_cache_path() -> PathBuf {
+    cache_root().join("hoyomap_marks.json.gz")
 }
 
 pub fn point_images_cache_dir() -> PathBuf {
@@ -428,5 +493,42 @@ mod tests {
         assert!(!reloaded.route_use_teleports);
         assert!(reloaded.route_use_statues);
         assert!((reloaded.route_teleport_cost - 95.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn region_offsets_apply_only_to_shifted_island_regions() {
+        // Inazuma islands shift west to match AppSample v72-rc1
+        let narukami = hoyolab_xy_to_display_xy([3512.0, 4935.0]);
+        assert!((narukami[0] - (3512.0 + APPSAMPLE_INAZUMA_OFFSET_X)).abs() < 1e-6);
+        assert!((narukami[1] - (4935.0 + APPSAMPLE_INAZUMA_OFFSET_Y)).abs() < 1e-6);
+
+        let watatsumi = hoyolab_xy_to_display_xy([71.0, 6124.0]);
+        assert!((watatsumi[0] - (71.0 + APPSAMPLE_INAZUMA_OFFSET_X)).abs() < 1e-6);
+
+        let (lx, ly, rx, ry) = hoyolab_box_to_display_box(2630.0, 4043.0, 4394.0, 5827.0);
+        assert!((rx - lx - (4394.0 - 2630.0)).abs() < 1e-6);
+        assert!((ry - ly - (5827.0 - 4043.0)).abs() < 1e-6);
+        assert!((lx - (2630.0 + APPSAMPLE_INAZUMA_OFFSET_X)).abs() < 1e-6);
+
+        // Easybreeze Holiday Resort (Natlan 5.8) shifts east to match AppSample v72-rc1
+        let resort = hoyolab_xy_to_display_xy([-15214.0, 1517.0]);
+        assert!((resort[0] - (-15214.0 + APPSAMPLE_EASYBREEZE_OFFSET_X)).abs() < 1e-6);
+        assert!((resort[1] - (1517.0 + APPSAMPLE_EASYBREEZE_OFFSET_Y)).abs() < 1e-6);
+
+        let (elx, ely, erx, ery) = hoyolab_box_to_display_box(-16094.0, 572.0, -14334.0, 2462.0);
+        assert!((erx - elx - (-14334.0 - -16094.0)).abs() < 1e-6);
+        assert!((ery - ely - (2462.0 - 572.0)).abs() < 1e-6);
+        assert!((elx - (-16094.0 + APPSAMPLE_EASYBREEZE_OFFSET_X)).abs() < 1e-6);
+
+        // Mainland (Liyue / Chasm / Sumeru / Mondstadt / Nod-Krai / Natlan mainland) stays untouched
+        assert_eq!(hoyolab_xy_to_display_xy([-521.0, 2822.0]), [-521.0, 2822.0]);
+        assert_eq!(hoyolab_xy_to_display_xy([-2963.0, 3788.0]), [-2963.0, 3788.0]);
+        assert_eq!(hoyolab_xy_to_display_xy([1400.0, -800.0]), [1400.0, -800.0]);
+        assert_eq!(hoyolab_xy_to_display_xy([-11490.0, 355.0]), [-11490.0, 355.0]);
+        assert_eq!(hoyolab_xy_to_display_xy([-12715.5, 6044.0]), [-12715.5, 6044.0]);
+        assert_eq!(
+            hoyolab_box_to_display_box(-1384.0, 2359.0, 342.0, 3285.0),
+            (-1384.0, 2359.0, 342.0, 3285.0)
+        );
     }
 }

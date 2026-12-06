@@ -88,6 +88,12 @@ pub struct SidebarState<'a> {
     pub total_labels_count: usize,
     pub show_pinned_markers: bool,
     pub pinned_markers_count: usize,
+    pub hoyomap_has_cookie: bool,
+    pub hoyomap_sync_busy: bool,
+    pub hoyomap_cookie_editor_open: &'a mut bool,
+    pub hoyomap_cookie_input: &'a mut String,
+    pub hoyomap_status_text: &'a str,
+    pub hoyomap_error_text: Option<&'a str>,
     pub area_items: &'a [SidebarAreaItem],
     pub visible_area_ids: &'a HashSet<i64>,
     pub filter_groups: &'a [SidebarFilterGroup],
@@ -126,6 +132,9 @@ pub enum SidebarAction {
     ToggleLabel(i64),
     ToggleGroupLabels(String),
     TogglePinnedMarkers,
+    SyncHoyomap,
+    SaveHoyomapCookieAndSync,
+    ClearHoyomapCookie,
     SearchChanged,
     SetRouteNodeCount(usize),
     ToggleRouteUseTeleports,
@@ -457,11 +466,137 @@ fn draw_markers_tab(
             {
                 actions.push(SidebarAction::TogglePinnedMarkers);
             }
+            ui.add_space(5.0);
+            draw_hoyomap_sync_controls(ui, state, actions);
         });
 
     draw_regions(ui, state, actions);
     ui.add_space(4.0);
     draw_category_grid(ui, state, actions);
+}
+
+fn draw_hoyomap_sync_controls(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState<'_>,
+    actions: &mut Vec<SidebarAction>,
+) {
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let total_w = ui.available_width();
+        let cookie_w = 74.0;
+        let sync_w = (total_w - cookie_w - gap).max(120.0);
+        let sync_label = if state.hoyomap_sync_busy {
+            "Đang sync HoYoMap..."
+        } else {
+            "Sync HoYoMap"
+        };
+        if action_button(
+            ui,
+            sync_label,
+            false,
+            true,
+            Vec2::new(sync_w, 26.0),
+            !state.hoyomap_sync_busy,
+        )
+        .on_hover_text(
+            "Kéo toàn bộ điểm đã mark trên HoYoMap về local (1 chiều, giữ nguyên ghim đã có trong app)",
+        )
+        .clicked()
+        {
+            if state.hoyomap_has_cookie {
+                actions.push(SidebarAction::SyncHoyomap);
+            } else {
+                *state.hoyomap_cookie_editor_open = true;
+            }
+        }
+
+        let cookie_btn_label = if *state.hoyomap_cookie_editor_open {
+            "Đóng"
+        } else {
+            "Cookie"
+        };
+        if action_button(
+            ui,
+            cookie_btn_label,
+            state.hoyomap_has_cookie,
+            false,
+            Vec2::new(cookie_w, 26.0),
+            !state.hoyomap_sync_busy,
+        )
+        .on_hover_text("Dán hoặc cập nhật Cookie HoYoLAB (hỗ trợ dán Cookie hoặc Copy as cURL)")
+        .clicked()
+        {
+            *state.hoyomap_cookie_editor_open = !*state.hoyomap_cookie_editor_open;
+        }
+    });
+
+    if let Some(err) = state.hoyomap_error_text {
+        ui.add_space(3.0);
+        ui.label(egui::RichText::new(err).size(11.0).color(STATUS_ERR_FG));
+    } else if !state.hoyomap_status_text.is_empty() {
+        ui.add_space(3.0);
+        let color = if state.hoyomap_has_cookie {
+            STATUS_LIVE_FG
+        } else {
+            TEXT_MUTED
+        };
+        ui.label(egui::RichText::new(state.hoyomap_status_text).size(11.0).color(color));
+    }
+
+    if *state.hoyomap_cookie_editor_open {
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(BG_VOID)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Dán Cookie hoặc 'Copy as cURL' từ F12 HoYoMap:")
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(3.0);
+                ui.add(
+                    egui::TextEdit::singleline(state.hoyomap_cookie_input)
+                        .password(true)
+                        .hint_text("Cookie: ltuid_v2=... hoặc curl '...'")
+                        .desired_width(ui.available_width())
+                        .text_color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let total_w = ui.available_width();
+                    let clear_w = 88.0;
+                    let save_w = (total_w - clear_w - gap).max(100.0);
+                    if action_button(
+                        ui,
+                        "Lưu & Sync",
+                        false,
+                        true,
+                        Vec2::new(save_w, 24.0),
+                        !state.hoyomap_sync_busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::SaveHoyomapCookieAndSync);
+                    }
+                    if action_button(
+                        ui,
+                        "Xóa Cookie",
+                        false,
+                        false,
+                        Vec2::new(clear_w, 24.0),
+                        state.hoyomap_has_cookie && !state.hoyomap_sync_busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SidebarAction::ClearHoyomapCookie);
+                    }
+                });
+            });
+    }
 }
 
 fn draw_search_bar(
@@ -1896,6 +2031,8 @@ mod tests {
         let mut route_collapsed_groups = HashSet::new();
         let mut route_only_visible_on_map = true;
         let mut regions_expanded = true;
+        let mut hoyomap_cookie_editor_open = true;
+        let mut hoyomap_cookie_input = String::new();
         let areas = vec![SidebarAreaItem {
             area_id: 1,
             name: "Mondstadt".to_owned(),
@@ -1952,6 +2089,12 @@ mod tests {
                     total_labels_count: 1,
                     show_pinned_markers: true,
                     pinned_markers_count: 2,
+                    hoyomap_has_cookie: false,
+                    hoyomap_sync_busy: false,
+                    hoyomap_cookie_editor_open: &mut hoyomap_cookie_editor_open,
+                    hoyomap_cookie_input: &mut hoyomap_cookie_input,
+                    hoyomap_status_text: "Chưa gắn Cookie HoYoLAB",
+                    hoyomap_error_text: None,
                     area_items: &areas,
                     visible_area_ids: &visible_areas,
                     filter_groups: &groups,

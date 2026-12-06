@@ -5,6 +5,7 @@ mod bubble;
 mod capture;
 mod config;
 mod data;
+mod hoyomap;
 mod locator;
 mod logger;
 mod route;

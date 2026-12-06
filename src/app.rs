@@ -3,11 +3,12 @@ use crate::bubble::{
 };
 use crate::capture::{find_genshin_target, LiveTracker, ScreenCapturer, TrackerEvent};
 use crate::config::{
-    base_dir, cache_root, default_cache_index_dir, load_user_settings, resolve_index_dir,
-    save_user_settings, tile_cache_dir, UserSettings, APPSAMPLE_MAX_Z, APPSAMPLE_MIN_Z,
-    APPSAMPLE_ORIGIN_MX, APPSAMPLE_ORIGIN_MY, APPSAMPLE_Z15_SCALE_X, APPSAMPLE_Z15_SCALE_Y,
-    MARKER_PIN_ICON_CENTER_Y, MARKER_PIN_ICON_SCALE, MARKER_PIN_TIP_Y, MARKER_SCALE, MAX_SCAN_HZ,
-    MIN_SCAN_HZ, TILE_SIZE, UNDERGROUND_MARKER_ICON_CENTER_Y, UNDERGROUND_MARKER_ICON_SCALE,
+    base_dir, cache_root, default_cache_index_dir, hoyolab_box_to_display_box,
+    hoyolab_xy_to_display_xy, load_user_settings, resolve_index_dir, save_user_settings,
+    tile_cache_dir, UserSettings, APPSAMPLE_MAX_Z, APPSAMPLE_MIN_Z, APPSAMPLE_ORIGIN_MX,
+    APPSAMPLE_ORIGIN_MY, APPSAMPLE_Z15_SCALE_X, APPSAMPLE_Z15_SCALE_Y, MARKER_PIN_ICON_CENTER_Y,
+    MARKER_PIN_ICON_SCALE, MARKER_PIN_TIP_Y, MARKER_SCALE, MAX_SCAN_HZ, MIN_SCAN_HZ, TILE_SIZE,
+    UNDERGROUND_MARKER_ICON_CENTER_Y, UNDERGROUND_MARKER_ICON_SCALE,
 };
 use crate::data::{
     area_name, area_sort_key, fetch_anchors, fetch_map_meta, fetch_or_load_point_image,
@@ -15,6 +16,12 @@ use crate::data::{
     load_or_fetch_underground_marker, load_spot_kinds, marker_matches_underground_filter,
     parent_category_name, parent_category_sort_key, point_info_url, Anchor, AssetResult,
     AssetWorkerPool, LabelInfo, MapMeta, Marker, MarkerIndex, PointInfo, UndergroundData,
+};
+use crate::hoyomap::{
+    clear_hoyolab_auth, extract_cookie_from_input, fetch_hoyomap_marks, load_hoyolab_auth,
+    load_hoyomap_marks_cache, mask_cookie_summary, merge_hoyomap_marks, save_hoyolab_auth,
+    save_hoyomap_marks_cache, HoyolabAuthConfig, HoyomapMarkRecord, HoyomapMarksCache,
+    HoyomapSyncError,
 };
 use crate::locator::{
     build_index_from_tiles, collect_leaf_anchor_boxes, locator_z0_to_map_xy, mat_from_bgr_bytes,
@@ -429,6 +436,15 @@ pub struct TeyvatMapApp {
     show_anchors: bool,
     show_pinned_markers: bool,
     pinned_marker_ids: HashSet<i64>,
+    hoyolab_cookie: String,
+    hoyomap_cookie_input: String,
+    hoyomap_cookie_editor_open: bool,
+    hoyomap_sync_busy: bool,
+    hoyomap_marks: HashMap<i64, HoyomapMarkRecord>,
+    hoyomap_status_text: String,
+    hoyomap_error_text: Option<String>,
+    hoyomap_sync_tx: Sender<Result<HoyomapMarksCache, HoyomapSyncError>>,
+    hoyomap_sync_rx: Receiver<Result<HoyomapMarksCache, HoyomapSyncError>>,
     hovered_marker_idx: Option<usize>,
     selected_marker_idx: Option<usize>,
     selected_marker_id: Option<i64>,
@@ -475,6 +491,7 @@ pub struct TeyvatMapApp {
     anchors_parent: Vec<Anchor>,
     anchors_child: Vec<Anchor>,
     anchors_leaf_boxes: Vec<(f64, f64, f64, f64)>,
+    locator_underground_data: Option<UndergroundData>,
 
     // Assets & textures
     assets: AssetWorkerPool,
@@ -576,6 +593,30 @@ impl TeyvatMapApp {
             crossbeam_channel::unbounded::<(i64, ColorImage, RgbaImage)>();
         let (point_detail_tx, point_detail_rx) =
             crossbeam_channel::unbounded::<PointDetailEvent>();
+        let (hoyomap_sync_tx, hoyomap_sync_rx) =
+            crossbeam_channel::unbounded::<Result<HoyomapMarksCache, HoyomapSyncError>>();
+        let hoyolab_cookie = load_hoyolab_auth().cookie;
+        let cached_hoyomap = load_hoyomap_marks_cache();
+        let hoyomap_marks: HashMap<i64, HoyomapMarkRecord> = cached_hoyomap
+            .as_ref()
+            .map(|c| {
+                c.records
+                    .iter()
+                    .map(|r| (r.point_id, r.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hoyomap_status_text = if !hoyolab_cookie.trim().is_empty() {
+            if let Some(ref c) = cached_hoyomap {
+                format!("Cache HoYoMap: {} điểm · {}", c.records.len(), mask_cookie_summary(&hoyolab_cookie))
+            } else {
+                mask_cookie_summary(&hoyolab_cookie)
+            }
+        } else if let Some(ref c) = cached_hoyomap {
+            format!("Cache HoYoMap: {} điểm (chưa gắn Cookie)", c.records.len())
+        } else {
+            "Chưa gắn Cookie HoYoLAB".to_string()
+        };
         let assets = AssetWorkerPool::start(cc.egui_ctx.clone(), 3);
 
         // Spawn startup background tasks
@@ -648,6 +689,15 @@ impl TeyvatMapApp {
             show_anchors: settings.show_anchors,
             show_pinned_markers: settings.show_pinned_markers,
             pinned_marker_ids: pinned_set,
+            hoyolab_cookie,
+            hoyomap_cookie_input: String::new(),
+            hoyomap_cookie_editor_open: false,
+            hoyomap_sync_busy: false,
+            hoyomap_marks,
+            hoyomap_status_text,
+            hoyomap_error_text: None,
+            hoyomap_sync_tx,
+            hoyomap_sync_rx,
             follow_player: settings.follow_player,
             filter_search: settings.filter_search.clone(),
             route_search: String::new(),
@@ -702,6 +752,7 @@ impl TeyvatMapApp {
             anchors_parent: Vec::new(),
             anchors_child: Vec::new(),
             anchors_leaf_boxes: Vec::new(),
+            locator_underground_data: None,
             assets,
             pin_rgba,
             underground_rgba: None,
@@ -872,7 +923,12 @@ impl TeyvatMapApp {
                     self.sync_locator_underground();
                     let _ = &mut meta;
                 }
-                StartupEvent::Spots(Ok((markers, labels))) => {
+                StartupEvent::Spots(Ok((mut markers, labels))) => {
+                    for m in &mut markers {
+                        let [dx, dy] = hoyolab_xy_to_display_xy([m.x, m.y]);
+                        m.x = dx;
+                        m.y = dy;
+                    }
                     let markers_arc = Arc::new(markers);
                     self.markers = Arc::clone(&markers_arc);
                     self.label_map = labels;
@@ -980,13 +1036,22 @@ impl TeyvatMapApp {
                 }
                 StartupEvent::Anchors(anchors) => {
                     self.anchors_loaded = true;
+                    // Locator patches must stay in raw HoYoLab coordinates to match map_z1_gray.npy
+                    self.anchors_leaf_boxes = collect_leaf_anchor_boxes(&anchors);
                     let mut parents = Vec::new();
                     let mut children = Vec::new();
                     fn walk(a: &Anchor, top: bool, p: &mut Vec<Anchor>, c: &mut Vec<Anchor>) {
+                        let mut display_anchor = a.clone();
+                        let (l_x, l_y, r_x, r_y) =
+                            hoyolab_box_to_display_box(a.l_x, a.l_y, a.r_x, a.r_y);
+                        display_anchor.l_x = l_x;
+                        display_anchor.l_y = l_y;
+                        display_anchor.r_x = r_x;
+                        display_anchor.r_y = r_y;
                         if top {
-                            p.push(a.clone());
+                            p.push(display_anchor);
                         } else {
-                            c.push(a.clone());
+                            c.push(display_anchor);
                         }
                         for ch in &a.children {
                             walk(ch, false, p, c);
@@ -997,7 +1062,6 @@ impl TeyvatMapApp {
                     }
                     self.anchors_parent = parents;
                     self.anchors_child = children;
-                    self.anchors_leaf_boxes = collect_leaf_anchor_boxes(&anchors);
                     self.sync_locator_anchors();
                 }
                 StartupEvent::UndergroundPin(opt_ci) => {
@@ -1006,7 +1070,16 @@ impl TeyvatMapApp {
                         st.marker_textures.clear();
                     }
                 }
-                StartupEvent::UndergroundData(ug) => {
+                StartupEvent::UndergroundData(mut ug) => {
+                    self.locator_underground_data = Some(ug.clone());
+                    for fl in &mut ug.floors {
+                        let (l_x, l_y, r_x, r_y) =
+                            hoyolab_box_to_display_box(fl.l_x, fl.l_y, fl.r_x, fl.r_y);
+                        fl.l_x = l_x;
+                        fl.l_y = l_y;
+                        fl.r_x = r_x;
+                        fl.r_y = r_y;
+                    }
                     let ug_arc = Arc::new(ug);
                     self.underground_data = Arc::clone(&ug_arc);
                     self.sidebar_stats.route_dirty = true;
@@ -1364,6 +1437,54 @@ impl TeyvatMapApp {
             }
         }
 
+        // Drain HoYoMap sync results
+        while let Ok(res) = self.hoyomap_sync_rx.try_recv() {
+            self.hoyomap_sync_busy = false;
+            match res {
+                Ok(cache) => {
+                    let web_total = cache.records.len();
+                    let newly_added =
+                        merge_hoyomap_marks(&mut self.pinned_marker_ids, &cache.records);
+                    self.hoyomap_marks = cache
+                        .records
+                        .iter()
+                        .map(|r| (r.point_id, r.clone()))
+                        .collect();
+                    if let Err(err) = save_hoyomap_marks_cache(&cache) {
+                        crate::log_warn!("hoyomap", "Không lưu được cache HoYoMap: {err}");
+                    }
+                    if !self.show_pinned_markers {
+                        if let Some(sel_id) = self.selected_marker_id {
+                            if self.pinned_marker_ids.contains(&sel_id) {
+                                self.clear_selected_marker();
+                            }
+                        }
+                    }
+                    self.check_route_completion(ctx);
+                    self.sync_pinned_to_shared(ctx);
+                    self.save_current_settings(ctx);
+                    self.hoyomap_error_text = None;
+                    self.hoyomap_status_text = format!(
+                        "Đã sync {web_total} điểm HoYoMap (+{newly_added} mới, tổng app: {})",
+                        self.pinned_marker_ids.len()
+                    );
+                    crate::log_info!(
+                        "hoyomap",
+                        "Sync thành công: {web_total} điểm web (+{newly_added} mới, tổng local={})",
+                        self.pinned_marker_ids.len()
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    crate::log_warn!("hoyomap", "Sync thất bại: {msg}");
+                    if matches!(err, HoyomapSyncError::AuthExpired(_)) {
+                        self.hoyomap_cookie_editor_open = true;
+                    }
+                    self.hoyomap_error_text = Some(msg);
+                }
+            }
+        }
+
         if self.last_retry_clear.elapsed() >= Duration::from_secs(30) {
             self.assets.failed_tiles.clear();
             self.assets.failed_icons.clear();
@@ -1542,6 +1663,64 @@ impl TeyvatMapApp {
         self.save_current_settings(ctx);
     }
 
+    fn start_hoyomap_sync(&mut self, ctx: &egui::Context) {
+        if self.hoyomap_sync_busy {
+            return;
+        }
+        let cookie = self.hoyolab_cookie.trim().to_string();
+        if cookie.is_empty() {
+            self.hoyomap_cookie_editor_open = true;
+            self.hoyomap_error_text = Some("Chưa cấu hình Cookie HoYoLAB.".to_string());
+            return;
+        }
+        self.hoyomap_sync_busy = true;
+        self.hoyomap_error_text = None;
+        self.hoyomap_status_text = "Đang tải điểm đã mark từ HoYoMap...".to_string();
+        let tx = self.hoyomap_sync_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_hoyomap_marks(&cookie);
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn save_hoyomap_cookie_and_sync(&mut self, ctx: &egui::Context) {
+        match extract_cookie_from_input(&self.hoyomap_cookie_input) {
+            Ok(cookie) => {
+                if let Err(err) = save_hoyolab_auth(&HoyolabAuthConfig {
+                    cookie: cookie.clone(),
+                }) {
+                    self.hoyomap_error_text = Some(err);
+                    return;
+                }
+                self.hoyolab_cookie = cookie;
+                self.hoyomap_cookie_input.clear();
+                self.hoyomap_cookie_editor_open = false;
+                self.hoyomap_error_text = None;
+                self.start_hoyomap_sync(ctx);
+            }
+            Err(err) => {
+                self.hoyomap_error_text = Some(err);
+            }
+        }
+    }
+
+    fn clear_hoyomap_cookie(&mut self) {
+        clear_hoyolab_auth();
+        self.hoyolab_cookie.clear();
+        self.hoyomap_cookie_input.clear();
+        self.hoyomap_error_text = None;
+        self.hoyomap_status_text = if self.hoyomap_marks.is_empty() {
+            "Chưa gắn Cookie HoYoLAB".to_string()
+        } else {
+            format!(
+                "Đã xóa Cookie · còn cache {} điểm HoYoMap",
+                self.hoyomap_marks.len()
+            )
+        };
+    }
+
     fn request_point_info(&mut self, point_id: i64, ctx: &egui::Context, force: bool) {
         if !force {
             if let Some(existing) = self.point_info_cache.get(&point_id) {
@@ -1626,12 +1805,15 @@ impl TeyvatMapApp {
 
     fn sync_locator_underground(&self) {
         if let Some(loc) = &self.locator {
-            if !self.underground_data.floors.is_empty()
+            let Some(ug_raw) = self.locator_underground_data.as_ref() else {
+                return;
+            };
+            if !ug_raw.floors.is_empty()
                 && self.meta_loaded
                 && self.meta.origin != [0.0, 0.0]
             {
                 let needs_rebuild = if let Ok(mut guard) = loc.try_lock() {
-                    if !guard.needs_underground_rebuild(self.underground_data.floors.len()) {
+                    if !guard.needs_underground_rebuild(ug_raw.floors.len()) {
                         guard.set_underground_origin(self.meta.origin);
                         false
                     } else {
@@ -1642,7 +1824,7 @@ impl TeyvatMapApp {
                 };
                 if needs_rebuild {
                     let loc_c = loc.clone();
-                    let ug_c = self.underground_data.clone();
+                    let ug_c = ug_raw.clone();
                     let origin = self.meta.origin;
                     std::thread::spawn(move || {
                         if let Ok(mut guard) = loc_c.lock() {
@@ -1747,7 +1929,11 @@ impl TeyvatMapApp {
         ensure_min_zoom: Option<f64>,
         ctx: &egui::Context,
     ) {
-        let [map_x, map_y] = locator_z0_to_map_xy(res.x_z0, res.y_z0, self.meta.origin);
+        let [map_x, map_y] = hoyolab_xy_to_display_xy(locator_z0_to_map_xy(
+            res.x_z0,
+            res.y_z0,
+            self.meta.origin,
+        ));
         if let Some(min_z) = ensure_min_zoom {
             if self.zoom < min_z {
                 self.zoom = min_z.clamp(self.min_zoom_ui, self.max_zoom_ui);
@@ -2270,6 +2456,12 @@ impl TeyvatMapApp {
                 total_labels_count,
                 show_pinned_markers: self.show_pinned_markers,
                 pinned_markers_count: self.pinned_marker_ids.len(),
+                hoyomap_has_cookie: !self.hoyolab_cookie.trim().is_empty(),
+                hoyomap_sync_busy: self.hoyomap_sync_busy,
+                hoyomap_cookie_editor_open: &mut self.hoyomap_cookie_editor_open,
+                hoyomap_cookie_input: &mut self.hoyomap_cookie_input,
+                hoyomap_status_text: &self.hoyomap_status_text,
+                hoyomap_error_text: self.hoyomap_error_text.as_deref(),
                 area_items: &self.area_items,
                 visible_area_ids: &self.visible_area_ids,
                 filter_groups: &self.filter_groups,
@@ -2398,6 +2590,15 @@ impl TeyvatMapApp {
                 }
                 SidebarAction::TogglePinnedMarkers => {
                     self.toggle_show_pinned_markers(ctx);
+                }
+                SidebarAction::SyncHoyomap => {
+                    self.start_hoyomap_sync(ctx);
+                }
+                SidebarAction::SaveHoyomapCookieAndSync => {
+                    self.save_hoyomap_cookie_and_sync(ctx);
+                }
+                SidebarAction::ClearHoyomapCookie => {
+                    self.clear_hoyomap_cookie();
                 }
                 SidebarAction::SearchChanged => {
                     self.settings.filter_search = self.filter_search.clone();

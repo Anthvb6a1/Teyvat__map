@@ -218,6 +218,14 @@ pub fn default_cache_index_dir() -> PathBuf {
     cache_root().join("locator_index")
 }
 
+pub fn log_dir() -> PathBuf {
+    cache_root().join("logs")
+}
+
+pub fn log_file_path() -> PathBuf {
+    log_dir().join("teyvat_map.log")
+}
+
 pub fn base_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent().map(|p| p.to_path_buf());
@@ -270,24 +278,75 @@ pub fn resolve_index_dir(explicit: Option<&Path>, app_base: Option<&Path>) -> Op
 
 pub fn load_user_settings_from(path: &Path) -> UserSettings {
     match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str::<UserSettings>(&raw)
-            .map(UserSettings::normalized)
-            .unwrap_or_default(),
-        Err(_) => UserSettings::default(),
+        Ok(raw) => match serde_json::from_str::<UserSettings>(&raw) {
+            Ok(s) => s.normalized(),
+            Err(e) => {
+                crate::log_warn!(
+                    "config",
+                    "Không parse được settings tại {}: {e} (dùng mặc định)",
+                    path.display()
+                );
+                UserSettings::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UserSettings::default(),
+        Err(e) => {
+            crate::log_warn!(
+                "config",
+                "Không đọc được settings tại {}: {e}",
+                path.display()
+            );
+            UserSettings::default()
+        }
     }
 }
 
 pub fn save_user_settings_to(path: &Path, settings: &UserSettings) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            crate::log_error!(
+                "config",
+                "Không tạo được thư mục settings {}: {e}",
+                parent.display()
+            );
+            return;
+        }
     }
     let normalized = settings.clone().normalized();
-    if let Ok(json) = serde_json::to_string_pretty(&normalized) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        } else {
-            let _ = std::fs::write(path, json.as_bytes());
+    match serde_json::to_string_pretty(&normalized) {
+        Ok(json) => {
+            let tmp = path.with_extension("json.tmp");
+            if let Err(e) = std::fs::write(&tmp, json.as_bytes()) {
+                crate::log_warn!(
+                    "config",
+                    "Ghi file tạm settings {} thất bại: {e}, thử ghi trực tiếp",
+                    tmp.display()
+                );
+                if let Err(e2) = std::fs::write(path, json.as_bytes()) {
+                    crate::log_error!(
+                        "config",
+                        "Ghi settings {} thất bại: {e2}",
+                        path.display()
+                    );
+                }
+            } else if let Err(e) = std::fs::rename(&tmp, path) {
+                crate::log_warn!(
+                    "config",
+                    "Đổi tên {} -> {} thất bại: {e}",
+                    tmp.display(),
+                    path.display()
+                );
+                if let Err(e2) = std::fs::write(path, json.as_bytes()) {
+                    crate::log_error!(
+                        "config",
+                        "Fallback ghi settings {} thất bại: {e2}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            crate::log_error!("config", "Lỗi serialize settings: {e}");
         }
     }
 }

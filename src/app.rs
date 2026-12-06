@@ -133,10 +133,10 @@ fn spawn_global_hotkey_listener(
         thread_id_out.store(GetCurrentThreadId(), Ordering::Relaxed);
         let mods = MOD_CONTROL | MOD_NOREPEAT;
         if let Err(err) = RegisterHotKey(None, HOTKEY_TOGGLE_MAP_ID, mods, b'M' as u32) {
-            eprintln!("Warning: could not register global hotkey Ctrl+M: {err}");
+            crate::log_warn!("hotkey", "Không đăng ký được phím tắt Ctrl+M: {err}");
         }
         if let Err(err) = RegisterHotKey(None, HOTKEY_PIN_NEXT_ID, mods, b'G' as u32) {
-            eprintln!("Warning: could not register global hotkey Ctrl+G: {err}");
+            crate::log_warn!("hotkey", "Không đăng ký được phím tắt Ctrl+G: {err}");
         }
 
         let mut msg = MSG::default();
@@ -397,6 +397,7 @@ pub struct TeyvatMapApp {
     show_underground: bool,
     underground_depth: u8,
     underground_data: UndergroundData,
+    auto_layer_pending: Option<(Option<(i64, u8)>, u8)>,
     show_anchors: bool,
     show_pinned_markers: bool,
     pinned_marker_ids: HashSet<i64>,
@@ -614,6 +615,7 @@ impl TeyvatMapApp {
             show_underground: settings.show_underground,
             underground_depth: settings.underground_depth,
             underground_data: UndergroundData::default(),
+            auto_layer_pending: None,
             show_anchors: settings.show_anchors,
             show_pinned_markers: settings.show_pinned_markers,
             pinned_marker_ids: pinned_set,
@@ -837,6 +839,7 @@ impl TeyvatMapApp {
                         self.apply_auto_origin();
                     }
                     self.sync_locator_anchors();
+                    self.sync_locator_underground();
                     let _ = &mut meta;
                 }
                 StartupEvent::Spots(Ok((markers, labels))) => {
@@ -940,7 +943,7 @@ impl TeyvatMapApp {
                 }
                 StartupEvent::Spots(Err(err)) => {
                     self.spots_loaded = true;
-                    eprintln!("Spots load error: {err}");
+                    crate::log_error!("startup", "Lỗi tải spot_kinds.json: {err}");
                 }
                 StartupEvent::Anchors(anchors) => {
                     self.anchors_loaded = true;
@@ -975,6 +978,7 @@ impl TeyvatMapApp {
                     if let Ok(mut st) = self.shared.lock() {
                         st.underground_data = ug;
                     }
+                    self.sync_locator_underground();
                 }
                 StartupEvent::LocatorReady {
                     locator,
@@ -988,10 +992,12 @@ impl TeyvatMapApp {
                         "Sẵn sàng ({keypoints} keypoints) · Ctrl+V hoặc [L] để theo dõi"
                     );
                     self.sync_locator_anchors();
+                    self.sync_locator_underground();
                 }
                 StartupEvent::LocatorMissing => {
                     self.locator = None;
                     self.locator_state = LocatorState::Missing;
+                    crate::log_warn!("locator", "Không tìm thấy SIFT+FLANN index");
                     self.locator_status_text =
                         "Chưa có SIFT+FLANN index. Bấm 'Tạo index từ tile cache' hoặc truyền --index-dir."
                             .to_string();
@@ -999,17 +1005,20 @@ impl TeyvatMapApp {
                 StartupEvent::LocatorFailed(err) => {
                     self.locator = None;
                     self.locator_state = LocatorState::Error;
+                    crate::log_error!("locator", "Nạp locator thất bại: {err}");
                     self.locator_status_text = format!("Lỗi locator: {err}");
                 }
                 StartupEvent::IndexBuildProgress(msg) => {
                     self.locator_status_text = msg;
                 }
                 StartupEvent::IndexBuildDone(dir) => {
+                    crate::log_info!("locator", "Đã tạo xong index tại {}", dir.display());
                     self.explicit_index_dir = Some(dir);
                     self.start_locator_init(ctx.clone());
                 }
                 StartupEvent::IndexBuildFailed(err) => {
                     self.locator_state = LocatorState::Error;
+                    crate::log_error!("locator", "Tạo index thất bại: {err}");
                     self.locator_status_text = format!("Lỗi tạo index: {err}");
                 }
                 StartupEvent::SingleLocateDone {
@@ -1022,6 +1031,10 @@ impl TeyvatMapApp {
                             self.apply_locate_result(&res, &source_label, true, Some(-1.5), ctx);
                         }
                         None => {
+                            crate::log_warn!(
+                                "locator",
+                                "Định vị ảnh đơn ({source_label}) không tìm thấy vị trí khớp"
+                            );
                             self.locator_status_text =
                                 format!("Không tìm thấy vị trí khớp trên bản đồ ({source_label}).");
                         }
@@ -1029,6 +1042,7 @@ impl TeyvatMapApp {
                 }
                 StartupEvent::SingleLocateFailed(err) => {
                     self.single_locate_busy = false;
+                    crate::log_error!("locator", "Lỗi định vị ảnh đơn: {err}");
                     self.locator_status_text = format!("Lỗi định vị ảnh: {err}");
                 }
             }
@@ -1280,6 +1294,10 @@ impl TeyvatMapApp {
                             self.point_info_cache.insert(point_id, info);
                         }
                         Err(err) => {
+                            crate::log_warn!(
+                                "point_info",
+                                "Lỗi tải thông tin điểm #{point_id}: {err}"
+                            );
                             self.point_info_errors.insert(point_id, err);
                         }
                     }
@@ -1297,6 +1315,7 @@ impl TeyvatMapApp {
                             self.point_image_errors.remove(&url);
                         }
                         Err(err) => {
+                            crate::log_warn!("point_image", "Lỗi tải ảnh {url}: {err}");
                             self.point_image_errors.insert(url, err);
                         }
                     }
@@ -1563,6 +1582,36 @@ impl TeyvatMapApp {
         }
     }
 
+    fn sync_locator_underground(&self) {
+        if let Some(loc) = &self.locator {
+            if !self.underground_data.floors.is_empty()
+                && self.meta_loaded
+                && self.meta.origin != [0.0, 0.0]
+            {
+                let needs_rebuild = if let Ok(mut guard) = loc.try_lock() {
+                    if !guard.needs_underground_rebuild(self.underground_data.floors.len()) {
+                        guard.set_underground_origin(self.meta.origin);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if needs_rebuild {
+                    let loc_c = loc.clone();
+                    let ug_c = self.underground_data.clone();
+                    let origin = self.meta.origin;
+                    std::thread::spawn(move || {
+                        if let Ok(mut guard) = loc_c.lock() {
+                            guard.set_underground_data(&ug_c, origin);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     fn apply_auto_origin(&mut self) {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -1663,28 +1712,106 @@ impl TeyvatMapApp {
         if center_on_player || self.follow_player {
             self.center = [map_x, map_y];
         }
+        let floor_suffix = match &res.underground_floor {
+            Some(ug) if !ug.floor_name.is_empty() => format!(" · B{} {}", ug.depth, ug.floor_name),
+            Some(ug) => format!(" · B{}", ug.depth),
+            None => String::new(),
+        };
         self.locator_status_text = if res.stage == "odometry"
             || res.stage.starts_with("local_template")
             || res.stage == "global_city_template"
+            || res.stage.starts_with("local_underground")
         {
             format!(
-                "Pos: ({:.0}, {:.0}) · {:.1} ms · {}% [{}] · {}",
-                map_x, map_y, res.elapsed_ms, res.inliers, res.stage, source_label
+                "Pos: ({:.0}, {:.0}) · {:.1} ms · {}% [{}]{} · {}",
+                map_x, map_y, res.elapsed_ms, res.inliers, res.stage, floor_suffix, source_label
             )
         } else {
             format!(
-                "Pos: ({:.0}, {:.0}) · {:.1} ms · {} inliers [{}] · {}",
-                map_x, map_y, res.elapsed_ms, res.inliers, res.stage, source_label
+                "Pos: ({:.0}, {:.0}) · {:.1} ms · {} inliers [{}]{} · {}",
+                map_x, map_y, res.elapsed_ms, res.inliers, res.stage, floor_suffix, source_label
             )
         };
+
+        // Automatic underground / surface layer switching with hysteresis
+        let target_layer = res
+            .underground_floor
+            .as_ref()
+            .map(|ug| (ug.floor_id, ug.depth));
+        let already_matches = match target_layer {
+            Some((_, d)) => self.show_underground && self.underground_depth == d,
+            None => !self.show_underground,
+        };
+        let mut layer_switched = false;
+        if already_matches {
+            self.auto_layer_pending = None;
+        } else {
+            let threshold = if center_on_player
+                || matches!(
+                    res.stage.as_str(),
+                    "global_underground_sift"
+                        | "local_underground_enter"
+                        | "local_underground_switch"
+                ) {
+                1u8
+            } else {
+                2u8
+            };
+            let count = match self.auto_layer_pending {
+                Some((prev_target, prev_cnt)) if prev_target == target_layer => {
+                    prev_cnt.saturating_add(1)
+                }
+                _ => 1,
+            };
+            if count >= threshold {
+                self.auto_layer_pending = None;
+                match target_layer {
+                    Some((fid, d)) => {
+                        self.show_underground = true;
+                        self.underground_depth = d;
+                        let has_tex = self
+                            .shared
+                            .lock()
+                            .map(|st| st.underground_textures.contains_key(&fid))
+                            .unwrap_or(false);
+                        if !has_tex {
+                            if let Some(fl) = self
+                                .underground_data
+                                .floors
+                                .iter()
+                                .find(|f| f.floor_id == fid)
+                            {
+                                self.assets
+                                    .request_underground_overlay(fid, &fl.overlay_url);
+                            }
+                        }
+                    }
+                    None => {
+                        self.show_underground = false;
+                    }
+                }
+                layer_switched = true;
+            } else {
+                self.auto_layer_pending = Some((target_layer, count));
+            }
+        }
+
         let bubble_active = if let Ok(mut st) = self.shared.lock() {
             st.player_pos = Some([map_x, map_y]);
             st.player_footprint_r = res.footprint_radius_z0.max(0.0);
             st.center = self.center;
+            if layer_switched {
+                st.show_underground = self.show_underground;
+                st.underground_depth = self.underground_depth;
+            }
             st.bubble_active
         } else {
             false
         };
+        if layer_switched {
+            ctx.request_repaint();
+            ctx.request_repaint_of(bubble_viewport_id());
+        }
         let teleport_auto_done = self
             .active_route
             .as_mut()
@@ -1779,13 +1906,20 @@ impl TeyvatMapApp {
             .to_string();
         match read_image_unicode(&path) {
             Ok(mat) => self.start_single_locate(mat, label, ctx),
-            Err(e) => self.locator_status_text = e,
+            Err(e) => {
+                crate::log_error!("locator", "Không đọc được ảnh {}: {e}", path.display());
+                self.locator_status_text = e;
+            }
         }
     }
 
     fn try_locate_from_clipboard(&mut self, ctx: &egui::Context) -> bool {
-        let Ok(mut cb) = arboard::Clipboard::new() else {
-            return false;
+        let mut cb = match arboard::Clipboard::new() {
+            Ok(cb) => cb,
+            Err(e) => {
+                crate::log_warn!("clipboard", "Không mở được clipboard: {e}");
+                return false;
+            }
         };
         let Ok(img) = cb.get_image() else {
             return false;
@@ -1802,9 +1936,14 @@ impl TeyvatMapApp {
             bgr.push(px[1]);
             bgr.push(px[0]);
         }
-        if let Ok(mat) = mat_from_bgr_bytes(&bgr, w, h) {
-            self.start_single_locate(mat, "Clipboard".to_string(), ctx);
-            return true;
+        match mat_from_bgr_bytes(&bgr, w, h) {
+            Ok(mat) => {
+                self.start_single_locate(mat, "Clipboard".to_string(), ctx);
+                return true;
+            }
+            Err(e) => {
+                crate::log_error!("clipboard", "Lỗi tạo Mat từ ảnh clipboard ({w}x{h}): {e}");
+            }
         }
         false
     }
@@ -1826,9 +1965,12 @@ impl TeyvatMapApp {
         let tx = self.startup_tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let res = {
-                let mut guard = loc.lock().unwrap();
-                guard.locate_global(&img_bgr, 96, None)
+            let res = match loc.lock() {
+                Ok(mut guard) => guard.locate_global(&img_bgr, 96, None),
+                Err(_) => {
+                    crate::log_error!("locator", "Locator mutex bị poisoned trong start_single_locate");
+                    Err("Locator mutex bị khóa.".to_string())
+                }
             };
             match res {
                 Ok(opt) => {
@@ -3066,6 +3208,12 @@ impl TeyvatMapApp {
                             self.show_debug_hud = !self.show_debug_hud;
                             self.save_current_settings(ctx);
                         }
+                        OverlayAction::OpenLogFolder => {
+                            if let Err(err) = crate::logger::open_log_folder() {
+                                crate::log_error!("app", "{err}");
+                                self.locator_status_text = err;
+                            }
+                        }
                     }
                 }
                 if has_overlay_actions {
@@ -3266,6 +3414,8 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             last_anchor_ts: Instant::now(),
             odometry_streak: 0,
             lost_frames: 0,
+            active_floor_id: None,
+            active_floor_hit: None,
         });
         let res_tr = loc
             .track_frame(&img_d1, &mut transition_sess, None, 96)?
@@ -3371,6 +3521,8 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
                 last_anchor_ts: Instant::now(),
                 odometry_streak: 0,
                 lost_frames: 0,
+                active_floor_id: None,
+                active_floor_hit: None,
             });
             let res_tp = loc
                 .track_frame(&img_d1, &mut tp_sess, None, 96)?
@@ -3439,6 +3591,134 @@ pub fn run_self_check(explicit_index: Option<&PathBuf>) -> Result<(), String> {
             return Err(format!("map_xy=({mx:.2}, {my:.2}) nằm ngoài Núi Gió Lặng!"));
         }
         println!("Coordinate conversion OK: map_xy=({mx:.2}, {my:.2}) in Núi Gió Lặng");
+    }
+
+    // 4b. Underground Case 1 (Global SIFT+FLANN) & Case 2 (Local Cave Entry / Floor Switch)
+    let ug_cases: [(&str, i64, u8, f64, f64); 3] = [
+        (
+            r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 12.49.56.14.png",
+            332,
+            2,
+            -7657.4,
+            -6977.1,
+        ),
+        (
+            r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 12.51.00.54.png",
+            335,
+            1,
+            -7356.7,
+            -6352.2,
+        ),
+        (
+            r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 12.51.13.24.png",
+            339,
+            4,
+            -6916.9,
+            -5903.6,
+        ),
+    ];
+    for (path_str, exp_fid, exp_depth, exp_mx, exp_my) in ug_cases {
+        let p = PathBuf::from(path_str);
+        if !p.is_file() {
+            continue;
+        }
+        let img = read_image_unicode(&p)?;
+        let res = loc
+            .locate_global(&img, 96, None)?
+            .ok_or_else(|| format!("Underground global không khớp {path_str}!"))?;
+        let ug_hit = res
+            .underground_floor
+            .as_ref()
+            .ok_or_else(|| format!("Underground global thiếu underground_floor cho {path_str} [{}]", res.stage))?;
+        let [mx, my] = locator_z0_to_map_xy(res.x_z0, res.y_z0, crate::config::DEFAULT_MAP_ORIGIN);
+        if ug_hit.floor_id != exp_fid
+            || ug_hit.depth != exp_depth
+            || (mx - exp_mx).abs() >= 12.0
+            || (my - exp_my).abs() >= 12.0
+        {
+            return Err(format!(
+                "Underground global sai lệch cho {path_str}: got fid={} B{} ({mx:.1}, {my:.1}), expected fid={exp_fid} B{exp_depth} ({exp_mx:.1}, {exp_my:.1})",
+                ug_hit.floor_id, ug_hit.depth
+            ));
+        }
+        println!(
+            "Underground Case 1 OK: fid={} B{} '{}' map=({mx:.1}, {my:.1}) inliers={} {:.1} ms [{}]",
+            ug_hit.floor_id, ug_hit.depth, ug_hit.floor_name, res.inliers, res.elapsed_ms, res.stage
+        );
+    }
+
+    let icecave_path = PathBuf::from(r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 12.51.00.54.png");
+    if icecave_path.is_file() {
+        let img = read_image_unicode(&icecave_path)?;
+        let (seed_xz0, seed_yz0) = crate::locator::map_xy_to_locator_z0(
+            -7356.7 + 30.0,
+            -6352.2 - 20.0,
+            crate::config::DEFAULT_MAP_ORIGIN,
+        );
+        let mut cave_sess = Some(TrackingSession {
+            last_z0: (seed_xz0, seed_yz0),
+            last_scale_z1: 0.416,
+            last_crop_gray: None,
+            last_anchor_ts: Instant::now(),
+            odometry_streak: 0,
+            lost_frames: 0,
+            active_floor_id: None,
+            active_floor_hit: None,
+        });
+        let res_enter = loc
+            .track_frame(&img, &mut cave_sess, None, 96)?
+            .ok_or_else(|| "Case 2a (surface -> cave) track_frame thất bại!".to_string())?;
+        let ug_hit = res_enter
+            .underground_floor
+            .as_ref()
+            .ok_or_else(|| "Case 2a thiếu underground_floor!".to_string())?;
+        if res_enter.stage != "local_underground_enter" || ug_hit.floor_id != 335 {
+            return Err(format!(
+                "Case 2a sai stage={} fid={}",
+                res_enter.stage, ug_hit.floor_id
+            ));
+        }
+        println!(
+            "Underground Case 2a (surface -> cave) OK: fid=335 {:.1} ms [{}]",
+            res_enter.elapsed_ms, res_enter.stage
+        );
+    }
+
+    let mansion_path = PathBuf::from(r"D:\Img_test\Genshin Impact Screenshot 2026.12.06 - 12.51.13.24.png");
+    if mansion_path.is_file() {
+        let img = read_image_unicode(&mansion_path)?;
+        let (seed_xz0, seed_yz0) = crate::locator::map_xy_to_locator_z0(
+            -6916.9 + 20.0,
+            -5903.6 - 15.0,
+            crate::config::DEFAULT_MAP_ORIGIN,
+        );
+        let mut switch_sess = Some(TrackingSession {
+            last_z0: (seed_xz0, seed_yz0),
+            last_scale_z1: 0.416,
+            last_crop_gray: None,
+            last_anchor_ts: Instant::now(),
+            odometry_streak: 0,
+            lost_frames: 0,
+            active_floor_id: Some(340),
+            active_floor_hit: None,
+        });
+        let res_sw = loc
+            .track_frame(&img, &mut switch_sess, None, 96)?
+            .ok_or_else(|| "Case 2b (floor switch 340 -> 339) track_frame thất bại!".to_string())?;
+        let ug_hit = res_sw
+            .underground_floor
+            .as_ref()
+            .ok_or_else(|| "Case 2b thiếu underground_floor!".to_string())?;
+        if res_sw.stage != "local_underground_switch" || ug_hit.floor_id != 339 {
+            return Err(format!(
+                "Case 2b sai stage={} fid={}",
+                res_sw.stage, ug_hit.floor_id
+            ));
+        }
+        println!(
+            "Underground Case 2b (floor switch 340 -> 339) OK: fid=339 {:.1} ms [{}]",
+            res_sw.elapsed_ms, res_sw.stage
+        );
     }
 
     // 5. UserSettings roundtrip check (temp path)

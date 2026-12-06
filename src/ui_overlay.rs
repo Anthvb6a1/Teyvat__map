@@ -55,6 +55,7 @@ pub enum OverlayAction {
     ToggleLive,
     EnterBubble,
     ToggleDebugHud,
+    OpenLogFolder,
 }
 
 pub struct OverlayOutput {
@@ -501,13 +502,27 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
                         .small()
                         .color(TEXT_SECONDARY),
                     );
-                    ui.label(
-                        egui::RichText::new(
-                            "Phím tắt: H:điểm  P:đã ghim  U:tầng ngầm  K:tên vùng  L:live  F:bám cam  B:bong bóng  R:tải lại  Home:vừa khung  Ctrl+V:ảnh",
-                        )
-                        .small()
-                        .color(TEXT_MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Phím tắt: H:điểm  P:đã ghim  U:tầng ngầm  K:tên vùng  L:live  F:bám cam  B:bong bóng  R:tải lại  Home:vừa khung  Ctrl+V:ảnh",
+                            )
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                        let log_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Mở log").small().color(GOLD_PRIMARY),
+                                )
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .on_hover_text("Mở thư mục lưu log lỗi (%USERPROFILE%\\.cache\\teyvat_map\\logs)");
+                        track_response(&log_btn, pointer, &mut pointer_over_overlay);
+                        push_action_if_clicked(&mut actions, log_btn.clicked(), OverlayAction::OpenLogFolder);
+                    });
                 }
             });
         });

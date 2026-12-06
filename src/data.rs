@@ -454,17 +454,29 @@ pub fn fetch_map_meta() -> MapMeta {
         ])
         .send();
 
-    let Ok(r) = resp else {
-        return MapMeta::default();
+    let r = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            crate::log_warn!("data", "fetch_map_meta lỗi mạng: {e}");
+            return MapMeta::default();
+        }
     };
-    let Ok(json) = r.json::<Value>() else {
-        return MapMeta::default();
+    if !r.status().is_success() {
+        crate::log_warn!("data", "fetch_map_meta HTTP {}", r.status());
+    }
+    let json = match r.json::<Value>() {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_warn!("data", "fetch_map_meta lỗi parse JSON: {e}");
+            return MapMeta::default();
+        }
     };
     let Some(detail) = json
         .get("data")
         .and_then(|d| d.get("info"))
         .and_then(|i| i.get("detail_v2"))
     else {
+        crate::log_warn!("data", "fetch_map_meta thiếu data.info.detail_v2");
         return MapMeta::default();
     };
 
@@ -543,25 +555,47 @@ pub fn fetch_anchors(force: bool) -> Vec<Anchor> {
         ])
         .send();
 
-    if let Ok(r) = resp {
-        if let Ok(v) = r.json::<Value>() {
-            if v.get("retcode").and_then(|c| c.as_i64()) == Some(0) {
-                if let Some(list) = v.get("data").and_then(|d| d.get("list")) {
-                    if let Ok(anchors) = serde_json::from_value::<Vec<Anchor>>(list.clone()) {
-                        if let Some(parent) = cache_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if let Ok(f) = File::create(&cache_path) {
-                            let mut enc = GzEncoder::new(f, Compression::default());
-                            if let Ok(json) = serde_json::to_string(&anchors) {
-                                let _ = enc.write_all(json.as_bytes());
+    match resp {
+        Ok(r) => {
+            if !r.status().is_success() {
+                crate::log_warn!("data", "fetch_anchors HTTP {}", r.status());
+            }
+            match r.json::<Value>() {
+                Ok(v) => {
+                    let retcode = v.get("retcode").and_then(|c| c.as_i64());
+                    if retcode == Some(0) {
+                        if let Some(list) = v.get("data").and_then(|d| d.get("list")) {
+                            match serde_json::from_value::<Vec<Anchor>>(list.clone()) {
+                                Ok(anchors) => {
+                                    if let Some(parent) = cache_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    match File::create(&cache_path) {
+                                        Ok(f) => {
+                                            let mut enc = GzEncoder::new(f, Compression::default());
+                                            if let Ok(json) = serde_json::to_string(&anchors) {
+                                                if let Err(e) = enc.write_all(json.as_bytes()) {
+                                                    crate::log_warn!("data", "Lỗi ghi anchors cache: {e}");
+                                                }
+                                            }
+                                        }
+                                        Err(e) => crate::log_warn!("data", "Không tạo được anchors cache: {e}"),
+                                    }
+                                    return anchors;
+                                }
+                                Err(e) => crate::log_warn!("data", "fetch_anchors lỗi decode Anchor: {e}"),
                             }
+                        } else {
+                            crate::log_warn!("data", "fetch_anchors thiếu data.list");
                         }
-                        return anchors;
+                    } else {
+                        crate::log_warn!("data", "fetch_anchors API retcode={retcode:?}");
                     }
                 }
+                Err(e) => crate::log_warn!("data", "fetch_anchors lỗi JSON: {e}"),
             }
         }
+        Err(e) => crate::log_warn!("data", "fetch_anchors lỗi mạng: {e}"),
     }
 
     // Fallback to stale cache if offline
@@ -685,24 +719,43 @@ pub fn fetch_underground_data(force: bool) -> UndergroundData {
         ])
         .send();
 
-    if let Ok(r) = resp {
-        if let Ok(v) = r.json::<Value>() {
-            if v.get("retcode").and_then(|c| c.as_i64()) == Some(0) {
-                if let Some(list) = v.get("data").and_then(|d| d.get("list")).and_then(|l| l.as_array()) {
-                    let ug = parse_underground_data(list);
-                    if let Some(parent) = cache_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Ok(f) = File::create(&cache_path) {
-                        let mut enc = GzEncoder::new(f, Compression::default());
-                        if let Ok(json) = serde_json::to_string(&ug) {
-                            let _ = enc.write_all(json.as_bytes());
+    match resp {
+        Ok(r) => {
+            if !r.status().is_success() {
+                crate::log_warn!("data", "fetch_underground_data HTTP {}", r.status());
+            }
+            match r.json::<Value>() {
+                Ok(v) => {
+                    let retcode = v.get("retcode").and_then(|c| c.as_i64());
+                    if retcode == Some(0) {
+                        if let Some(list) = v.get("data").and_then(|d| d.get("list")).and_then(|l| l.as_array()) {
+                            let ug = parse_underground_data(list);
+                            if let Some(parent) = cache_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            match File::create(&cache_path) {
+                                Ok(f) => {
+                                    let mut enc = GzEncoder::new(f, Compression::default());
+                                    if let Ok(json) = serde_json::to_string(&ug) {
+                                        if let Err(e) = enc.write_all(json.as_bytes()) {
+                                            crate::log_warn!("data", "Lỗi ghi point_group cache: {e}");
+                                        }
+                                    }
+                                }
+                                Err(e) => crate::log_warn!("data", "Không tạo được point_group cache: {e}"),
+                            }
+                            return ug;
+                        } else {
+                            crate::log_warn!("data", "fetch_underground_data thiếu data.list");
                         }
+                    } else {
+                        crate::log_warn!("data", "fetch_underground_data API retcode={retcode:?}");
                     }
-                    return ug;
                 }
+                Err(e) => crate::log_warn!("data", "fetch_underground_data lỗi JSON: {e}"),
             }
         }
+        Err(e) => crate::log_warn!("data", "fetch_underground_data lỗi mạng: {e}"),
     }
 
     if cache_path.is_file() {
@@ -875,20 +928,31 @@ pub fn load_or_fetch_underground_marker() -> Option<ColorImage> {
         if let Some(img) = load_color_image_from_path(&p) {
             return Some(img);
         }
+        crate::log_warn!("data", "File cache underground_marker.png lỗi decode, tải lại");
     }
     let client = build_http_client();
-    if let Ok(r) = client.get(UNDERGROUND_MARKER_URL).send() {
-        if r.status().is_success() {
-            if let Ok(bytes) = r.bytes() {
-                if bytes.len() > 50 {
-                    if let Some(parent) = p.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&p, &bytes);
-                    return decode_rgba_bytes(&bytes);
+    match client.get(UNDERGROUND_MARKER_URL).send() {
+        Ok(r) if r.status().is_success() => match r.bytes() {
+            Ok(bytes) if bytes.len() > 50 => {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
+                if let Err(e) = std::fs::write(&p, &bytes) {
+                    crate::log_warn!("data", "Không lưu được underground_marker.png: {e}");
+                }
+                let decoded = decode_rgba_bytes(&bytes);
+                if decoded.is_none() {
+                    crate::log_warn!("data", "Không giải mã được underground_marker.png");
+                }
+                return decoded;
             }
-        }
+            Ok(bytes) => {
+                crate::log_warn!("data", "underground_marker.png quá nhỏ ({} bytes)", bytes.len());
+            }
+            Err(e) => crate::log_warn!("data", "Lỗi đọc bytes underground_marker: {e}"),
+        },
+        Ok(r) => crate::log_warn!("data", "Tải underground_marker HTTP {}", r.status()),
+        Err(e) => crate::log_warn!("data", "Tải underground_marker lỗi mạng: {e}"),
     }
     None
 }
@@ -903,13 +967,35 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn write_atomic(path: &Path, data: &[u8]) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            crate::log_warn_throttled!("data", "mkdir_atomic", 10, "Không tạo được thư mục {}: {e}", parent.display());
+            return;
+        }
     }
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{n}.tmp"));
-    if std::fs::write(&tmp, data).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+    match std::fs::write(&tmp, data) {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                crate::log_warn_throttled!(
+                    "data",
+                    "rename_atomic",
+                    10,
+                    "Không đổi tên cache {} -> {}: {e}",
+                    tmp.display(),
+                    path.display()
+                );
+            }
+        }
+        Err(e) => {
+            crate::log_warn_throttled!(
+                "data",
+                "write_atomic",
+                10,
+                "Không ghi được file tạm {}: {e}",
+                tmp.display()
+            );
         }
     }
 }
@@ -996,17 +1082,49 @@ impl AssetWorkerPool {
                                 None
                             };
                             if image.is_none() {
-                                if let Ok(r) = client.get(&url).send() {
-                                    if r.status().is_success() {
-                                        if let Ok(bytes) = r.bytes() {
-                                            if bytes.len() > 100 {
-                                                if let Some(decoded) = decode_rgba_bytes(&bytes) {
-                                                    write_atomic(&cache_p, &bytes);
-                                                    image = Some(decoded);
-                                                }
+                                match client.get(&url).send() {
+                                    Ok(r) if r.status().is_success() => match r.bytes() {
+                                        Ok(bytes) if bytes.len() > 100 => {
+                                            if let Some(decoded) = decode_rgba_bytes(&bytes) {
+                                                write_atomic(&cache_p, &bytes);
+                                                image = Some(decoded);
+                                            } else {
+                                                crate::log_warn_throttled!(
+                                                    "assets",
+                                                    "tile_decode",
+                                                    10,
+                                                    "Lỗi giải mã tile z={tz} ({tx},{ty})"
+                                                );
                                             }
                                         }
-                                    }
+                                        Ok(bytes) => crate::log_warn_throttled!(
+                                            "assets",
+                                            "tile_size",
+                                            10,
+                                            "Tile z={tz} ({tx},{ty}) quá nhỏ ({} bytes)",
+                                            bytes.len()
+                                        ),
+                                        Err(e) => crate::log_warn_throttled!(
+                                            "assets",
+                                            "tile_read",
+                                            10,
+                                            "Lỗi đọc tile z={tz} ({tx},{ty}): {e}"
+                                        ),
+                                    },
+                                    Ok(r) if r.status().as_u16() != 404 => crate::log_warn_throttled!(
+                                        "assets",
+                                        "tile_http",
+                                        10,
+                                        "Tile z={tz} ({tx},{ty}) HTTP {}",
+                                        r.status()
+                                    ),
+                                    Ok(_) => {}
+                                    Err(e) => crate::log_warn_throttled!(
+                                        "assets",
+                                        "tile_net",
+                                        10,
+                                        "Lỗi tải tile z={tz} ({tx},{ty}): {e}"
+                                    ),
                                 }
                             }
                             let _ = tx_out.send(AssetResult::Tile { tx, ty, tz, image });
@@ -1023,17 +1141,42 @@ impl AssetWorkerPool {
                                 None
                             };
                             if image.is_none() && !url.is_empty() {
-                                if let Ok(r) = client.get(&url).send() {
-                                    if r.status().is_success() {
-                                        if let Ok(bytes) = r.bytes() {
-                                            if bytes.len() > 50 {
-                                                if let Some(decoded) = decode_rgba_bytes(&bytes) {
-                                                    write_atomic(&save_path, &bytes);
-                                                    image = Some(decoded);
-                                                }
+                                match client.get(&url).send() {
+                                    Ok(r) if r.status().is_success() => match r.bytes() {
+                                        Ok(bytes) if bytes.len() > 50 => {
+                                            if let Some(decoded) = decode_rgba_bytes(&bytes) {
+                                                write_atomic(&save_path, &bytes);
+                                                image = Some(decoded);
+                                            } else {
+                                                crate::log_warn_throttled!(
+                                                    "assets",
+                                                    "icon_decode",
+                                                    10,
+                                                    "Lỗi giải mã icon label_id={label_id}"
+                                                );
                                             }
                                         }
-                                    }
+                                        Ok(_) => {}
+                                        Err(e) => crate::log_warn_throttled!(
+                                            "assets",
+                                            "icon_read",
+                                            10,
+                                            "Lỗi đọc icon label_id={label_id}: {e}"
+                                        ),
+                                    },
+                                    Ok(r) => crate::log_warn_throttled!(
+                                        "assets",
+                                        "icon_http",
+                                        10,
+                                        "Icon label_id={label_id} HTTP {}",
+                                        r.status()
+                                    ),
+                                    Err(e) => crate::log_warn_throttled!(
+                                        "assets",
+                                        "icon_net",
+                                        10,
+                                        "Lỗi tải icon label_id={label_id}: {e}"
+                                    ),
                                 }
                             }
                             let _ = tx_out.send(AssetResult::Icon {
@@ -1051,17 +1194,42 @@ impl AssetWorkerPool {
                                 None
                             };
                             if image.is_none() && !url.is_empty() {
-                                if let Ok(r) = client.get(&url).send() {
-                                    if r.status().is_success() {
-                                        if let Ok(bytes) = r.bytes() {
-                                            if bytes.len() > 100 {
-                                                if let Some(decoded) = decode_rgba_bytes(&bytes) {
-                                                    write_atomic(&cache_p, &bytes);
-                                                    image = Some(decoded);
-                                                }
+                                match client.get(&url).send() {
+                                    Ok(r) if r.status().is_success() => match r.bytes() {
+                                        Ok(bytes) if bytes.len() > 100 => {
+                                            if let Some(decoded) = decode_rgba_bytes(&bytes) {
+                                                write_atomic(&cache_p, &bytes);
+                                                image = Some(decoded);
+                                            } else {
+                                                crate::log_warn_throttled!(
+                                                    "assets",
+                                                    "ug_decode",
+                                                    10,
+                                                    "Lỗi giải mã overlay floor_id={floor_id}"
+                                                );
                                             }
                                         }
-                                    }
+                                        Ok(_) => {}
+                                        Err(e) => crate::log_warn_throttled!(
+                                            "assets",
+                                            "ug_read",
+                                            10,
+                                            "Lỗi đọc overlay floor_id={floor_id}: {e}"
+                                        ),
+                                    },
+                                    Ok(r) => crate::log_warn_throttled!(
+                                        "assets",
+                                        "ug_http",
+                                        10,
+                                        "Overlay floor_id={floor_id} HTTP {}",
+                                        r.status()
+                                    ),
+                                    Err(e) => crate::log_warn_throttled!(
+                                        "assets",
+                                        "ug_net",
+                                        10,
+                                        "Lỗi tải overlay floor_id={floor_id}: {e}"
+                                    ),
                                 }
                             }
                             let _ = tx_out.send(AssetResult::UndergroundOverlay { floor_id, image });

@@ -1,19 +1,17 @@
 # Project Status
 
-- **Updated:** 2026-12-05 22:58
-- **Branch / Focus:** `main` — Route điều hướng hỗ trợ Điểm dịch chuyển & Thất Thiên Thần Tượng + chỉ dẫn đỏ đặc biệt trên bong bóng
+- **Updated:** 2026-12-06 14:28
+- **Branch / Focus:** `main` — Bổ sung hệ thống ghi log lỗi ra file (`logs/teyvat_map.log`) & panic hook
 
 ## Vừa làm xong
-- Nâng cấp [src/route.rs](file:///d:/Teyvat__map/src/route.rs) với bộ giải đường đi ngắn nhất hỗ trợ dịch chuyển (`build_shortest_route_with_teleports`, `collect_route_teleports`, `count_route_teleports`):
-  - Giữ nguyên thuật toán chọn & sắp xếp thứ tự vật phẩm như cũ (bắt đầu từ vật phẩm gần nhân vật nhất rồi nối các điểm lân cận), sau đó hậu xử lý từng chặng `A → B`: chèn Điểm dịch chuyển (`label_id = 3`) hoặc Thất Thiên Thần Tượng (`label_id = 2`) làm bước trung gian `A → C → B` khi `teleport_cost + dist(C, B) < dist(A, B)` (mặc định `DEFAULT_TELEPORT_COST = 60.0`).
-  - Điểm tele có `is_teleport = true`, hoàn thành riêng qua `auto_complete_teleport_at` (khi Live Tracker định vị tới bán kính `30.0`) hoặc `Ctrl+G` mà không ghim vào `pinned_marker_ids`; `remaining_path_length` chỉ tính quãng đi bộ.
-- Thêm màu `TELEPORT_ACCENT`/`TELEPORT_BRIGHT`/`TELEPORT_TEXT_FG` trong [src/theme.rs](file:///d:/Teyvat__map/src/theme.rs) và vẽ chỉ dẫn đỏ đặc biệt trong `paint_route_overlay`: tia/đường đứt nét đỏ phát sáng, mũi tên kép, vòng hào quang kép 4 kim cương ở mục tiêu, và mũi tên cánh đỏ + huy hiệu sao 4 cánh trên vành bong bóng chat.
-- Thêm tham số `route_use_teleports`, `route_use_statues`, `route_teleport_cost` trong [src/config.rs](file:///d:/Teyvat__map/src/config.rs), UI cấu hình & trạng thái trong [src/ui_sidebar.rs](file:///d:/Teyvat__map/src/ui_sidebar.rs), menu chuột phải trong [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), và tích hợp hoàn chỉnh vào [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
-- Kiểm thử: `cargo test --release` & `cargo build --release` thành công.
+- Thêm [src/logger.rs](file:///d:/Teyvat__map/src/logger.rs): ghi log ra `%USERPROFILE%\.cache\teyvat_map\logs\teyvat_map.log` (tự xoay vòng ở 5 MB sang `.1`), timestamp giờ địa phương (`GetLocalTime`), `log_*_throttled!` chống spam vòng lặp, và global panic hook kèm backtrace cho bản release (`windows_subsystem = "windows"`).
+- Gắn log vào các điểm lỗi/cảnh báo ở [src/main.rs](file:///d:/Teyvat__map/src/main.rs), [src/config.rs](file:///d:/Teyvat__map/src/config.rs), [src/data.rs](file:///d:/Teyvat__map/src/data.rs), [src/capture.rs](file:///d:/Teyvat__map/src/capture.rs), [src/locator.rs](file:///d:/Teyvat__map/src/locator.rs), [src/underground_locator.rs](file:///d:/Teyvat__map/src/underground_locator.rs), [src/tray.rs](file:///d:/Teyvat__map/src/tray.rs), [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
+- Thêm nút `Mở log` trong Debug HUD ([src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs)) để mở nhanh thư mục log.
+- Kiểm thử: `cargo test --release` (50 passed), `cargo build --release`, và `target\release\teyvat_map.exe --self-check` (`SELF_CHECK_PASSED`, `EXIT=0`, log đã ghi timestamp thực tế).
 
 ## Đang dở / Vấn đề cần lưu ý
-- Chưa test tương tác GUI trực tiếp với cửa sổ game thật (chỉ định tele theo route + auto-complete khi Live Tracker nhảy tới điểm dịch chuyển + quan sát chỉ dẫn đỏ trên bong bóng).
-- Còn 6 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`.
+- Chưa test tương tác GUI trực tiếp khi chạy/tele liên tục trong game thật giữa mặt đất và các tầng hầm chồng nhau.
+- Còn 7 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`, `src/underground_locator.rs`.
 
 ## Bước tiếp theo
-- Mở `target\release\teyvat_map.exe`, vào tab Điều Hướng để bật/tắt Điểm dịch chuyển, Thất Thiên Thần Tượng, thử tạo route và kiểm tra chỉ dẫn đỏ trên bong bóng chat trong game.
+- Mở `target\release\teyvat_map.exe`, bật Live Tracker (`[L]`/`Ctrl+V`) và test thực tế trong game; nếu gặp lỗi định vị/capture/mạng, bấm nút Info -> `Mở log` để xem chi tiết trong `teyvat_map.log`.

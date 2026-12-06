@@ -6,21 +6,25 @@ mod capture;
 mod config;
 mod data;
 mod locator;
+mod logger;
 mod route;
 mod theme;
 mod tray;
 mod ui_overlay;
 mod ui_sidebar;
+mod underground_locator;
 
 use app::{run_capture_test, run_self_check, TeyvatMapApp};
-use config::load_user_settings;
+use config::{base_dir, default_cache_index_dir, load_user_settings, tile_cache_dir};
 use eframe::egui;
+use locator::build_index_from_tiles;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     let mut no_cache = false;
     let mut self_check = false;
     let mut test_capture = false;
+    let mut rebuild_index = false;
     let mut index_dir: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
@@ -29,6 +33,7 @@ fn main() -> eframe::Result<()> {
             "--no-cache" => no_cache = true,
             "--self-check" => self_check = true,
             "--test-capture" => test_capture = true,
+            "--rebuild-index" => rebuild_index = true,
             "--index-dir" => {
                 if let Some(val) = args.next() {
                     index_dir = Some(PathBuf::from(val));
@@ -38,18 +43,41 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    if self_check || test_capture {
+    let mode = if rebuild_index {
+        "rebuild-index"
+    } else if test_capture {
+        "test-capture"
+    } else if self_check {
+        "self-check"
+    } else {
+        "gui"
+    };
+    logger::init(mode);
+
+    if self_check || test_capture || rebuild_index {
         #[cfg(not(debug_assertions))]
         unsafe {
             use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
-        let res = if test_capture {
+        let res = if rebuild_index {
+            let out_dir = index_dir.clone().unwrap_or_else(|| {
+                let bundled = base_dir().join("locator_index");
+                if bundled.is_dir() {
+                    bundled
+                } else {
+                    default_cache_index_dir()
+                }
+            });
+            build_index_from_tiles(&tile_cache_dir(), &out_dir, |msg| println!("{msg}"))
+                .map(|_| ())
+        } else if test_capture {
             run_capture_test(index_dir.as_ref())
         } else {
             run_self_check(index_dir.as_ref())
         };
         if let Err(err) = res {
+            log_error!("cli", "Mode '{mode}' failed: {err}");
             eprintln!("CHECK_FAILED: {err}");
             std::process::exit(1);
         }
@@ -79,9 +107,13 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "Teyvat Interactive Map Viewer",
         options,
         Box::new(move |cc| Ok(Box::new(TeyvatMapApp::new(cc, no_cache, index_dir)))),
-    )
+    );
+    if let Err(ref err) = res {
+        log_error!("app", "eframe::run_native exited with error: {err}");
+    }
+    res
 }

@@ -1,7 +1,9 @@
 use crate::config::{
-    anchors_cache_path, default_cache_index_dir, DEFAULT_MAP_ORIGIN, LOCATOR_Z0_TILE_OFFSET_PX,
+    anchors_cache_path, default_cache_index_dir, point_group_cache_path, DEFAULT_MAP_ORIGIN,
+    LOCATOR_Z0_TILE_OFFSET_PX,
 };
-use crate::data::Anchor;
+use crate::data::{Anchor, UndergroundData};
+use crate::underground_locator::UndergroundLocator;
 use flate2::read::GzDecoder;
 use memmap2::Mmap;
 use opencv::{
@@ -48,6 +50,13 @@ pub struct ExtractedMinimap {
     pub has_cyan_arrow: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndergroundFloorHit {
+    pub floor_id: i64,
+    pub depth: u8,
+    pub floor_name: String,
+}
+
 pub struct TrackingSession {
     pub last_z0: (f64, f64),
     pub last_scale_z1: f64,
@@ -55,6 +64,8 @@ pub struct TrackingSession {
     pub last_anchor_ts: Instant,
     pub odometry_streak: u32,
     pub lost_frames: u32,
+    pub active_floor_id: Option<i64>,
+    pub active_floor_hit: Option<UndergroundFloorHit>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +87,7 @@ pub struct LocateResult {
     pub stage: String,
     pub elapsed_ms: f64,
     pub timings: LocateTimings,
+    pub underground_floor: Option<UndergroundFloorHit>,
 }
 
 fn find_cyan_arrow_centroid(
@@ -150,6 +162,13 @@ pub fn locator_z0_to_map_xy(x_z0: f64, y_z0: f64, origin: [f64; 2]) -> [f64; 2] 
         x_z0 + LOCATOR_Z0_TILE_OFFSET_PX - origin[0],
         y_z0 + LOCATOR_Z0_TILE_OFFSET_PX - origin[1],
     ]
+}
+
+pub fn map_xy_to_locator_z0(map_x: f64, map_y: f64, origin: [f64; 2]) -> (f64, f64) {
+    (
+        map_x + origin[0] - LOCATOR_Z0_TILE_OFFSET_PX,
+        map_y + origin[1] - LOCATOR_Z0_TILE_OFFSET_PX,
+    )
 }
 
 pub fn read_image_unicode(path: &Path) -> Result<Mat, String> {
@@ -497,6 +516,14 @@ fn load_cached_anchor_boxes() -> Vec<(f64, f64, f64, f64)> {
     collect_leaf_anchor_boxes(&anchors)
 }
 
+fn load_cached_underground_data() -> Option<UndergroundData> {
+    let bytes = std::fs::read(point_group_cache_path()).ok()?;
+    let mut dec = GzDecoder::new(&bytes[..]);
+    let mut s = String::new();
+    dec.read_to_string(&mut s).ok()?;
+    serde_json::from_str::<UndergroundData>(&s).ok()
+}
+
 pub struct TeyvatMinimapLocator {
     // Drop flann before descriptors because OpenCV FLANN can hold a reference to the training Mat.
     flann: flann::Index,
@@ -514,6 +541,9 @@ pub struct TeyvatMinimapLocator {
     bf: Ptr<BFMatcher>,
     anchor_patches_2x: Vec<AnchorPatch2x>,
     last_city_template_miss: Option<Instant>,
+    last_underground_global_miss: Option<Instant>,
+    map_origin: [f64; 2],
+    underground: Option<UndergroundLocator>,
 }
 
 impl TeyvatMinimapLocator {
@@ -611,12 +641,34 @@ impl TeyvatMinimapLocator {
             bf,
             anchor_patches_2x: Vec::new(),
             last_city_template_miss: None,
+            last_underground_global_miss: None,
+            map_origin: DEFAULT_MAP_ORIGIN,
+            underground: None,
         };
         loc.set_anchor_boxes(&load_cached_anchor_boxes(), DEFAULT_MAP_ORIGIN);
+        if let Some(ug) = load_cached_underground_data() {
+            loc.underground = UndergroundLocator::new(&ug);
+        }
         Ok(loc)
     }
 
+    pub fn needs_underground_rebuild(&self, floor_count: usize) -> bool {
+        self.underground.as_ref().map(|u| u.floor_count()) != Some(floor_count)
+    }
+
+    pub fn set_underground_origin(&mut self, origin: [f64; 2]) {
+        self.map_origin = origin;
+    }
+
+    pub fn set_underground_data(&mut self, ug: &UndergroundData, origin: [f64; 2]) {
+        self.map_origin = origin;
+        if self.needs_underground_rebuild(ug.floors.len()) {
+            self.underground = UndergroundLocator::new(ug);
+        }
+    }
+
     pub fn set_anchor_boxes(&mut self, boxes_map_xy: &[(f64, f64, f64, f64)], origin: [f64; 2]) {
+        self.map_origin = origin;
         if boxes_map_xy.is_empty() || self.z1_to_z0 <= 0.0 {
             return;
         }
@@ -930,7 +982,7 @@ impl TeyvatMinimapLocator {
         Some((a, b, tx, ty))
     }
 
-    fn fit_affine_candidate(
+    pub(crate) fn fit_affine_candidate(
         sub_q: &[[f32; 2]],
         sub_m: &[[f32; 2]],
         rf: f64,
@@ -1116,10 +1168,11 @@ impl TeyvatMinimapLocator {
             stage: stage.to_string(),
             elapsed_ms,
             timings,
+            underground_floor: None,
         }
     }
 
-    fn scan_template_peak(
+    pub(crate) fn scan_template_peak(
         res: &Mat,
         excl_rad: i32,
     ) -> Result<Option<(f64, f64, f64, f64, i32, i32)>, String> {
@@ -1269,7 +1322,50 @@ impl TeyvatMinimapLocator {
         ex: &ExtractedMinimap,
         checks: i32,
     ) -> Result<Option<LocateResult>, String> {
-        self.locate_global_extracted_inner(ex, checks, true)
+        self.locate_global_extracted_inner(ex, checks, true, true)
+    }
+
+    fn build_underground_result(
+        &self,
+        ex: &ExtractedMinimap,
+        map_x: f64,
+        map_y: f64,
+        scale_z0: f64,
+        angle_deg: f64,
+        inliers: usize,
+        total_candidates: usize,
+        reproj_err: f64,
+        stage: &str,
+        elapsed_ms: f64,
+        hit: UndergroundFloorHit,
+    ) -> LocateResult {
+        let (x_z0, y_z0) = map_xy_to_locator_z0(map_x, map_y, self.map_origin);
+        let z1_to_z0 = self.z1_to_z0.max(1e-6);
+        LocateResult {
+            x_z1: x_z0 / z1_to_z0,
+            y_z1: y_z0 / z1_to_z0,
+            x_z0,
+            y_z0,
+            scale_z1: scale_z0 / z1_to_z0,
+            scale_z0,
+            angle_deg,
+            inliers,
+            total_candidates,
+            reproj_err,
+            minimap_center: ex.center,
+            minimap_radius: ex.r_in,
+            footprint_radius_z0: ex.r as f64 * scale_z0,
+            crop_mode: ex.mode.clone(),
+            stage: stage.to_string(),
+            elapsed_ms,
+            timings: LocateTimings {
+                preprocess_ms: 0.0,
+                sift_ms: 0.0,
+                flann_ms: 0.0,
+                voting_ransac_ms: elapsed_ms,
+            },
+            underground_floor: Some(hit),
+        }
     }
 
     fn locate_global_extracted_inner(
@@ -1277,14 +1373,45 @@ impl TeyvatMinimapLocator {
         ex: &ExtractedMinimap,
         checks: i32,
         allow_city_template: bool,
+        allow_underground: bool,
     ) -> Result<Option<LocateResult>, String> {
         if let Some(res) = self.locate_global_pass(ex, 1.0, checks, "")? {
             self.last_city_template_miss = None;
+            self.last_underground_global_miss = None;
             return Ok(Some(res));
         }
         if let Some(res) = self.locate_global_pass(ex, 0.45, checks, "_city")? {
             self.last_city_template_miss = None;
+            self.last_underground_global_miss = None;
             return Ok(Some(res));
+        }
+        if allow_underground {
+            if let Some(ref mut ug) = self.underground {
+                let t_ug = Instant::now();
+                if let Some((mx, my, sc_z0, ang, inl, n_cand, err, hit)) =
+                    ug.locate_global(ex, checks)?
+                {
+                    let elapsed_ms = t_ug.elapsed().as_secs_f64() * 1000.0;
+                    self.last_city_template_miss = None;
+                    self.last_underground_global_miss = None;
+                    return Ok(Some(self.build_underground_result(
+                        ex,
+                        mx,
+                        my,
+                        sc_z0,
+                        ang,
+                        inl,
+                        n_cand,
+                        err,
+                        "global_underground_sift",
+                        elapsed_ms,
+                        hit,
+                    )));
+                }
+                if ex.has_cyan_arrow {
+                    self.last_underground_global_miss = Some(Instant::now());
+                }
+            }
         }
         if allow_city_template {
             if let Some(res) = self.locate_global_city_template(ex)? {
@@ -1386,6 +1513,7 @@ impl TeyvatMinimapLocator {
                             }
                         }
                         Err(_) => {
+                            crate::log_error!("locator", "city coarse worker thread panicked");
                             if thread_err.is_none() {
                                 thread_err = Some("city coarse worker panicked".to_string());
                             }
@@ -1542,6 +1670,7 @@ impl TeyvatMinimapLocator {
                             flann_ms: 0.0,
                             voting_ransac_ms: elapsed_ms,
                         },
+                        underground_floor: None,
                     }));
                 }
             }
@@ -1869,6 +1998,41 @@ impl TeyvatMinimapLocator {
             }
         }
 
+        // Stage 3: masked template fallback around top FLANN vote bins when sparse terrain yields < 5 local SIFT inliers
+        if best_result.is_none()
+            && crop_scale_in >= 0.99
+            && ex.has_cyan_arrow
+            && !dedup_centers.is_empty()
+        {
+            let mut best_tpl: Option<(LocateResult, f64)> = None;
+            for &(_, cx1, cy1) in dedup_centers.iter().take(3) {
+                let pred_z0 = (cx1 as f64 * self.z1_to_z0, cy1 as f64 * self.z1_to_z0);
+                if let Some((res, score)) = self.locate_local_template_on_crop(
+                    ex,
+                    pred_z0,
+                    &[0.833, 0.72, 0.92, 0.45],
+                    96,
+                    0.72,
+                )? {
+                    if best_tpl.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
+                        best_tpl = Some((res, score));
+                    }
+                }
+            }
+            if let Some((mut res, _)) = best_tpl {
+                let t4 = Instant::now();
+                res.stage = format!("stage3_flann_template{stage_suffix}");
+                res.timings = LocateTimings {
+                    preprocess_ms: (t1 - t0).as_secs_f64() * 1000.0,
+                    sift_ms: (t2 - t1).as_secs_f64() * 1000.0,
+                    flann_ms: (t3 - t2).as_secs_f64() * 1000.0,
+                    voting_ransac_ms: (t4 - t3).as_secs_f64() * 1000.0,
+                };
+                res.elapsed_ms = (t4 - t0).as_secs_f64() * 1000.0;
+                return Ok(Some(res));
+            }
+        }
+
         let t4 = Instant::now();
         let Some((fit, n_cand, stage)) = best_result else {
             return Ok(None);
@@ -2150,6 +2314,7 @@ impl TeyvatMinimapLocator {
                 flann_ms: 0.0,
                 voting_ransac_ms: elapsed_ms,
             },
+            underground_floor: None,
         };
         Ok(Some((res, best_val)))
     }
@@ -2256,8 +2421,19 @@ impl TeyvatMinimapLocator {
         let ex = Self::extract_minimap(img_bgr, full_size)?;
         let prep_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        let allow_city = self
+            .last_city_template_miss
+            .map(|t| t.elapsed() >= Duration::from_secs(1))
+            .unwrap_or(true);
+        let allow_ug = self
+            .last_underground_global_miss
+            .map(|t| t.elapsed() >= Duration::from_secs(1))
+            .unwrap_or(true);
+
         if session.is_none() {
-            if let Some(mut res) = self.locate_global_extracted(&ex, checks)? {
+            if let Some(mut res) =
+                self.locate_global_extracted_inner(&ex, checks, allow_city, allow_ug)?
+            {
                 res.timings.preprocess_ms += prep_ms;
                 res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 *session = Some(TrackingSession {
@@ -2267,6 +2443,8 @@ impl TeyvatMinimapLocator {
                     last_anchor_ts: Instant::now(),
                     odometry_streak: 0,
                     lost_frames: 0,
+                    active_floor_id: res.underground_floor.as_ref().map(|u| u.floor_id),
+                    active_floor_hit: res.underground_floor.clone(),
                 });
                 return Ok(Some(res));
             }
@@ -2274,8 +2452,156 @@ impl TeyvatMinimapLocator {
         }
 
         if let Some(sess) = session.as_mut() {
-            // Tier 1: Frame-to-frame visual odometry + fast local map snap
-            if ex.has_cyan_arrow {
+            if let Some(cur_fid) = sess.active_floor_id {
+                if ex.has_cyan_arrow {
+                    let odom = if let Some(ref prev_crop) = sess.last_crop_gray {
+                        Self::estimate_minimap_odometry(prev_crop, &ex.crop_gray)?
+                    } else {
+                        None
+                    };
+                    let scale_z0 = sess.last_scale_z1 * self.z1_to_z0;
+                    let pred_z0 = if let Some((mv_x, mv_y, _)) = odom {
+                        (
+                            sess.last_z0.0 + mv_x * scale_z0,
+                            sess.last_z0.1 + mv_y * scale_z0,
+                        )
+                    } else {
+                        sess.last_z0
+                    };
+                    let pred_map_xy = locator_z0_to_map_xy(pred_z0.0, pred_z0.1, self.map_origin);
+
+                    if let Some((_, _, odom_score)) = odom {
+                        let search_rad = if sess.odometry_streak >= 6 { 44 } else { 24 };
+                        let near_scales_z0 = [scale_z0, scale_z0 * 0.92, scale_z0 * 1.08];
+                        if let Some(ref mut ug) = self.underground {
+                            if let Some((mx, my, sc_z0, score, hit)) = ug.locate_local_on_floor(
+                                &ex,
+                                cur_fid,
+                                (pred_map_xy[0], pred_map_xy[1]),
+                                &near_scales_z0,
+                                search_rad,
+                                0.58,
+                            )? {
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let mut res = self.build_underground_result(
+                                    &ex,
+                                    mx,
+                                    my,
+                                    sc_z0,
+                                    0.0,
+                                    (score * 100.0).round() as usize,
+                                    100,
+                                    (1.0 - score).max(0.0),
+                                    "local_underground_template",
+                                    elapsed_ms,
+                                    hit.clone(),
+                                );
+                                res.timings.preprocess_ms += prep_ms;
+                                sess.last_z0 = (res.x_z0, res.y_z0);
+                                sess.last_scale_z1 = res.scale_z1;
+                                sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                                sess.last_anchor_ts = Instant::now();
+                                sess.odometry_streak = 0;
+                                sess.lost_frames = 0;
+                                sess.active_floor_id = Some(hit.floor_id);
+                                sess.active_floor_hit = Some(hit);
+                                return Ok(Some(res));
+                            }
+                        }
+
+                        if sess.odometry_streak < 3 {
+                            sess.last_z0 = pred_z0;
+                            sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.odometry_streak = sess.odometry_streak.saturating_add(1);
+                            sess.lost_frames = 0;
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            return Ok(Some(LocateResult {
+                                x_z1: pred_z0.0 / self.z1_to_z0,
+                                y_z1: pred_z0.1 / self.z1_to_z0,
+                                x_z0: pred_z0.0,
+                                y_z0: pred_z0.1,
+                                scale_z1: sess.last_scale_z1,
+                                scale_z0,
+                                angle_deg: 0.0,
+                                inliers: (odom_score * 100.0).round() as usize,
+                                total_candidates: 100,
+                                reproj_err: (1.0 - odom_score).max(0.0),
+                                minimap_center: ex.center,
+                                minimap_radius: ex.r_in,
+                                footprint_radius_z0: ex.r as f64 * scale_z0,
+                                crop_mode: ex.mode,
+                                stage: "odometry".to_string(),
+                                elapsed_ms,
+                                timings: LocateTimings {
+                                    preprocess_ms: prep_ms,
+                                    sift_ms: 0.0,
+                                    flann_ms: 0.0,
+                                    voting_ransac_ms: (elapsed_ms - prep_ms).max(0.0),
+                                },
+                                underground_floor: sess.active_floor_hit.clone(),
+                            }));
+                        }
+                    }
+
+                    if sess.lost_frames < 3 {
+                        if let Some(ref mut ug) = self.underground {
+                            if let Some((mx, my, sc_z0, score, hit)) = ug.locate_local_nearby(
+                                &ex,
+                                (pred_map_xy[0], pred_map_xy[1]),
+                                Some(cur_fid),
+                                80,
+                                0.62,
+                            )? {
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let mut res = self.build_underground_result(
+                                    &ex,
+                                    mx,
+                                    my,
+                                    sc_z0,
+                                    0.0,
+                                    (score * 100.0).round() as usize,
+                                    100,
+                                    (1.0 - score).max(0.0),
+                                    "local_underground_switch",
+                                    elapsed_ms,
+                                    hit.clone(),
+                                );
+                                res.timings.preprocess_ms += prep_ms;
+                                sess.last_z0 = (res.x_z0, res.y_z0);
+                                sess.last_scale_z1 = res.scale_z1;
+                                sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                                sess.last_anchor_ts = Instant::now();
+                                sess.odometry_streak = 0;
+                                sess.lost_frames = 0;
+                                sess.active_floor_id = Some(hit.floor_id);
+                                sess.active_floor_hit = Some(hit);
+                                return Ok(Some(res));
+                            }
+                        }
+
+                        if let Some((mut res, _)) = self.locate_local_template_on_crop(
+                            &ex,
+                            pred_z0,
+                            &[0.833, 0.278, 0.45, 0.65],
+                            80,
+                            0.64,
+                        )? {
+                            res.timings.preprocess_ms += prep_ms;
+                            res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            sess.last_z0 = (res.x_z0, res.y_z0);
+                            sess.last_scale_z1 = res.scale_z1;
+                            sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_anchor_ts = Instant::now();
+                            sess.odometry_streak = 0;
+                            sess.lost_frames = 0;
+                            sess.active_floor_id = None;
+                            sess.active_floor_hit = None;
+                            return Ok(Some(res));
+                        }
+                    }
+                }
+            } else if ex.has_cyan_arrow {
+                // Tier 1: Frame-to-frame visual odometry + fast local map snap
                 let odom = if let Some(ref prev_crop) = sess.last_crop_gray {
                     Self::estimate_minimap_odometry(prev_crop, &ex.crop_gray)?
                 } else {
@@ -2337,6 +2663,44 @@ impl TeyvatMinimapLocator {
                         }
                     }
 
+                    if sess.odometry_streak >= 3 {
+                        if let Some(ref mut ug) = self.underground {
+                            let pred_map_xy = locator_z0_to_map_xy(pred_z0.0, pred_z0.1, self.map_origin);
+                            if let Some((mx, my, sc_z0, score, hit)) = ug.locate_local_nearby(
+                                &ex,
+                                (pred_map_xy[0], pred_map_xy[1]),
+                                None,
+                                96,
+                                0.62,
+                            )? {
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let mut res = self.build_underground_result(
+                                    &ex,
+                                    mx,
+                                    my,
+                                    sc_z0,
+                                    0.0,
+                                    (score * 100.0).round() as usize,
+                                    100,
+                                    (1.0 - score).max(0.0),
+                                    "local_underground_enter",
+                                    elapsed_ms,
+                                    hit.clone(),
+                                );
+                                res.timings.preprocess_ms += prep_ms;
+                                sess.last_z0 = (res.x_z0, res.y_z0);
+                                sess.last_scale_z1 = res.scale_z1;
+                                sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                                sess.last_anchor_ts = Instant::now();
+                                sess.odometry_streak = 0;
+                                sess.lost_frames = 0;
+                                sess.active_floor_id = Some(hit.floor_id);
+                                sess.active_floor_hit = Some(hit);
+                                return Ok(Some(res));
+                            }
+                        }
+                    }
+
                     // Pure Odometry Fallback
                     sess.last_z0 = pred_z0;
                     sess.last_crop_gray = ex.crop_gray.try_clone().ok();
@@ -2366,6 +2730,7 @@ impl TeyvatMinimapLocator {
                             flann_ms: 0.0,
                             voting_ransac_ms: (elapsed_ms - prep_ms).max(0.0),
                         },
+                        underground_floor: None,
                     }));
                 }
 
@@ -2388,15 +2753,51 @@ impl TeyvatMinimapLocator {
                         sess.lost_frames = 0;
                         return Ok(Some(res));
                     }
+
+                    // Case 2: walked from surface into cave/tunnel
+                    if let Some(ref mut ug) = self.underground {
+                        let pred_map_xy =
+                            locator_z0_to_map_xy(sess.last_z0.0, sess.last_z0.1, self.map_origin);
+                        if let Some((mx, my, sc_z0, score, hit)) = ug.locate_local_nearby(
+                            &ex,
+                            (pred_map_xy[0], pred_map_xy[1]),
+                            None,
+                            96,
+                            0.62,
+                        )? {
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let mut res = self.build_underground_result(
+                                &ex,
+                                mx,
+                                my,
+                                sc_z0,
+                                0.0,
+                                (score * 100.0).round() as usize,
+                                100,
+                                (1.0 - score).max(0.0),
+                                "local_underground_enter",
+                                elapsed_ms,
+                                hit.clone(),
+                            );
+                            res.timings.preprocess_ms += prep_ms;
+                            sess.last_z0 = (res.x_z0, res.y_z0);
+                            sess.last_scale_z1 = res.scale_z1;
+                            sess.last_crop_gray = ex.crop_gray.try_clone().ok();
+                            sess.last_anchor_ts = Instant::now();
+                            sess.odometry_streak = 0;
+                            sess.lost_frames = 0;
+                            sess.active_floor_id = Some(hit.floor_id);
+                            sess.active_floor_hit = Some(hit);
+                            return Ok(Some(res));
+                        }
+                    }
                 }
             }
 
             // Tier 3: Global re-localize (teleport / loading / post-menu)
-            let allow_city = self
-                .last_city_template_miss
-                .map(|t| t.elapsed() >= Duration::from_secs(1))
-                .unwrap_or(true);
-            if let Some(mut res) = self.locate_global_extracted_inner(&ex, checks, allow_city)? {
+            if let Some(mut res) =
+                self.locate_global_extracted_inner(&ex, checks, allow_city, allow_ug)?
+            {
                 res.timings.preprocess_ms += prep_ms;
                 res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 sess.last_z0 = (res.x_z0, res.y_z0);
@@ -2405,6 +2806,8 @@ impl TeyvatMinimapLocator {
                 sess.last_anchor_ts = Instant::now();
                 sess.odometry_streak = 0;
                 sess.lost_frames = 0;
+                sess.active_floor_id = res.underground_floor.as_ref().map(|u| u.floor_id);
+                sess.active_floor_hit = res.underground_floor.clone();
                 return Ok(Some(res));
             }
 
@@ -2448,6 +2851,131 @@ impl TeyvatMinimapLocator {
         }
         Ok(None)
     }
+}
+
+pub(crate) fn extract_sift_grid_bucketed<F: FnMut(String)>(
+    canvas: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    pad: usize,
+    cell_size: usize,
+    max_per_cell: usize,
+    mut progress_cb: F,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    // Unlimited per-window nfeatures + spatial sub-cell bucketing so high-contrast
+    // mountains/towns cannot evict keypoints from adjacent snowfields, lakes, or beaches.
+    let mut sift = SIFT::create(0, 3, 0.015, 10.0, 1.6, false)
+        .map_err(|e| format!("SIFT create: {e}"))?;
+
+    let mut pts_flat: Vec<f32> = Vec::new();
+    let mut sizes: Vec<f32> = Vec::new();
+    let mut angles: Vec<f32> = Vec::new();
+    let mut desc_flat: Vec<f32> = Vec::new();
+    let mut windows_processed = 0usize;
+
+    for y0 in (0..height).step_by(stride) {
+        let y1 = (y0 + stride).min(height);
+        for x0 in (0..width).step_by(stride) {
+            let x1 = (x0 + stride).min(width);
+            let mut non_zero = false;
+            'scan: for r in y0..y1 {
+                let row = &canvas[r * width + x0..r * width + x1];
+                if row.iter().any(|&v| v > 0) {
+                    non_zero = true;
+                    break 'scan;
+                }
+            }
+            if !non_zero {
+                continue;
+            }
+
+            let wx0 = x0.saturating_sub(pad);
+            let wy0 = y0.saturating_sub(pad);
+            let wx1 = (x1 + pad).min(width);
+            let wy1 = (y1 + pad).min(height);
+            let pw = wx1 - wx0;
+            let ph = wy1 - wy0;
+
+            let mut patch =
+                Mat::new_rows_cols_with_default(ph as i32, pw as i32, CV_8UC1, Scalar::all(0.0))
+                    .map_err(|e| format!("Patch alloc: {e}"))?;
+            {
+                let dst = patch.data_bytes_mut().map_err(|e| format!("Patch mut: {e}"))?;
+                for r in 0..ph {
+                    let s0 = (wy0 + r) * width + wx0;
+                    dst[r * pw..(r + 1) * pw].copy_from_slice(&canvas[s0..s0 + pw]);
+                }
+            }
+
+            let mut kps = Vector::<KeyPoint>::new();
+            let mut des = Mat::default();
+            sift.detect_and_compute(&patch, &Mat::default(), &mut kps, &mut des, false)
+                .map_err(|e| format!("SIFT grid: {e}"))?;
+            windows_processed += 1;
+            if des.empty() || kps.is_empty() {
+                continue;
+            }
+            if des.typ() != CV_32F {
+                let mut tmp = Mat::default();
+                let _ = des.convert_to(&mut tmp, CV_32F, 1.0, 0.0);
+                des = tmp;
+            }
+            let des_bytes = des.data_bytes().map_err(|e| format!("des bytes: {e}"))?;
+
+            let lx0 = (x0 - wx0) as f32;
+            let lx1 = (x1 - wx0) as f32;
+            let ly0 = (y0 - wy0) as f32;
+            let ly1 = (y1 - wy0) as f32;
+
+            let mut buckets: HashMap<(usize, usize), Vec<(f32, f32, f32, f32, f32, usize)>> =
+                HashMap::new();
+            for i in 0..kps.len() {
+                let kp = kps.get(i).map_err(|e| format!("kp get: {e}"))?;
+                let kx = kp.pt().x;
+                let ky = kp.pt().y;
+                if kx >= lx0 && kx < lx1 && ky >= ly0 && ky < ly1 {
+                    let gx = kx + wx0 as f32;
+                    let gy = ky + wy0 as f32;
+                    let bx = (gx.max(0.0) as usize) / cell_size.max(1);
+                    let by = (gy.max(0.0) as usize) / cell_size.max(1);
+                    buckets.entry((bx, by)).or_default().push((
+                        kp.response().abs(),
+                        gx,
+                        gy,
+                        kp.size(),
+                        kp.angle(),
+                        i,
+                    ));
+                }
+            }
+
+            let mut bucket_keys: Vec<(usize, usize)> = buckets.keys().copied().collect();
+            bucket_keys.sort_unstable();
+            for key in bucket_keys {
+                if let Some(mut items) = buckets.remove(&key) {
+                    items.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    for (_, gx, gy, sz, ang, idx) in items.into_iter().take(max_per_cell) {
+                        pts_flat.push(gx);
+                        pts_flat.push(gy);
+                        sizes.push(sz);
+                        angles.push(ang);
+                        let off = idx * 128 * 4;
+                        for chunk in des_bytes[off..off + 128 * 4].chunks_exact(4) {
+                            desc_flat.push(f32::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3],
+                            ]));
+                        }
+                    }
+                }
+            }
+            if windows_processed % 25 == 0 {
+                progress_cb(format!("Đang trích SIFT ({windows_processed} vùng)..."));
+            }
+        }
+    }
+
+    Ok((pts_flat, sizes, angles, desc_flat))
 }
 
 pub fn build_index_from_tiles<F: FnMut(String)>(
@@ -2534,90 +3062,16 @@ pub fn build_index_from_tiles<F: FnMut(String)>(
     write_npy_u8(&npy_path, CANVAS_H, CANVAS_W, &canvas)?;
 
     progress_cb("Đang trích xuất đặc trưng SIFT...".to_string());
-    let mut sift = SIFT::create(2500, 3, 0.02, 10.0, 1.6, false)
-        .map_err(|e| format!("SIFT create: {e}"))?;
-
-    let stride = 768usize;
-    let pad = 128usize;
-    let mut pts_flat: Vec<f32> = Vec::new();
-    let mut sizes: Vec<f32> = Vec::new();
-    let mut angles: Vec<f32> = Vec::new();
-    let mut desc_flat: Vec<f32> = Vec::new();
-    let mut windows_processed = 0usize;
-
-    for y0 in (0..CANVAS_H).step_by(stride) {
-        let y1 = (y0 + stride).min(CANVAS_H);
-        for x0 in (0..CANVAS_W).step_by(stride) {
-            let x1 = (x0 + stride).min(CANVAS_W);
-            let mut non_zero = false;
-            'scan: for r in y0..y1 {
-                let row = &canvas[r * CANVAS_W + x0..r * CANVAS_W + x1];
-                if row.iter().any(|&v| v > 0) {
-                    non_zero = true;
-                    break 'scan;
-                }
-            }
-            if !non_zero {
-                continue;
-            }
-
-            let wx0 = x0.saturating_sub(pad);
-            let wy0 = y0.saturating_sub(pad);
-            let wx1 = (x1 + pad).min(CANVAS_W);
-            let wy1 = (y1 + pad).min(CANVAS_H);
-            let pw = wx1 - wx0;
-            let ph = wy1 - wy0;
-
-            let mut patch = Mat::new_rows_cols_with_default(ph as i32, pw as i32, CV_8UC1, Scalar::all(0.0))
-                .map_err(|e| format!("Patch alloc: {e}"))?;
-            {
-                let dst = patch.data_bytes_mut().map_err(|e| format!("Patch mut: {e}"))?;
-                for r in 0..ph {
-                    let s0 = (wy0 + r) * CANVAS_W + wx0;
-                    dst[r * pw..(r + 1) * pw].copy_from_slice(&canvas[s0..s0 + pw]);
-                }
-            }
-
-            let mut kps = Vector::<KeyPoint>::new();
-            let mut des = Mat::default();
-            sift.detect_and_compute(&patch, &Mat::default(), &mut kps, &mut des, false)
-                .map_err(|e| format!("SIFT grid: {e}"))?;
-            windows_processed += 1;
-            if des.empty() || kps.is_empty() {
-                continue;
-            }
-            if des.typ() != CV_32F {
-                let mut tmp = Mat::default();
-                let _ = des.convert_to(&mut tmp, CV_32F, 1.0, 0.0);
-                des = tmp;
-            }
-            let des_bytes = des.data_bytes().map_err(|e| format!("des bytes: {e}"))?;
-
-            let lx0 = (x0 - wx0) as f32;
-            let lx1 = (x1 - wx0) as f32;
-            let ly0 = (y0 - wy0) as f32;
-            let ly1 = (y1 - wy0) as f32;
-
-            for i in 0..kps.len() {
-                let kp = kps.get(i).map_err(|e| format!("kp get: {e}"))?;
-                let kx = kp.pt().x;
-                let ky = kp.pt().y;
-                if kx >= lx0 && kx < lx1 && ky >= ly0 && ky < ly1 {
-                    pts_flat.push(kx + wx0 as f32);
-                    pts_flat.push(ky + wy0 as f32);
-                    sizes.push(kp.size());
-                    angles.push(kp.angle());
-                    let off = i * 128 * 4;
-                    for chunk in des_bytes[off..off + 128 * 4].chunks_exact(4) {
-                        desc_flat.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                    }
-                }
-            }
-            if windows_processed % 25 == 0 {
-                progress_cb(format!("Đang trích SIFT ({windows_processed} vùng)..."));
-            }
-        }
-    }
+    let (pts_flat, sizes, angles, desc_flat) = extract_sift_grid_bucketed(
+        &canvas,
+        CANVAS_W,
+        CANVAS_H,
+        768,
+        128,
+        64,
+        20,
+        &mut progress_cb,
+    )?;
 
     let n_kp = sizes.len();
     if n_kp == 0 {
@@ -2661,6 +3115,10 @@ pub fn build_index_from_tiles<F: FnMut(String)>(
     flann_idx
         .save(&*out_dir.join("flann_rs.index").to_string_lossy())
         .map_err(|e| format!("FLANN save: {e}"))?;
+    let legacy_flann = out_dir.join("flann.index");
+    if legacy_flann.is_file() {
+        let _ = std::fs::remove_file(legacy_flann);
+    }
 
     progress_cb(format!("Hoàn tất index ({n_kp} keypoints)"));
     Ok(out_dir.to_path_buf())
@@ -2681,6 +3139,9 @@ mod tests {
         let [mx, my] = locator_z0_to_map_xy(19312.6, 11376.2, [24207.0, 16411.0]);
         assert!((mx - (-798.4)).abs() < 1e-3);
         assert!((my - (-938.8)).abs() < 1e-3);
+        let (rx_z0, ry_z0) = map_xy_to_locator_z0(mx, my, [24207.0, 16411.0]);
+        assert!((rx_z0 - 19312.6).abs() < 1e-6);
+        assert!((ry_z0 - 11376.2).abs() < 1e-6);
     }
 
     #[test]
@@ -2759,5 +3220,40 @@ mod tests {
 
         let cross_corr = highpass_masked_corr(&ramp, &textured, &mask, w, h);
         assert!(cross_corr.abs() < 0.25, "cross_corr={cross_corr}");
+    }
+
+    #[test]
+    fn bucketed_sift_preserves_low_contrast_subcells() {
+        let w = 256usize;
+        let h = 256usize;
+        let mut canvas = vec![120u8; w * h];
+        // Left half: dense, high-contrast pattern that produces hundreds of strong SIFT keypoints
+        for y in 0..h {
+            for x in 0..128 {
+                let v = 128.0
+                    + 90.0 * (x as f64 * 0.42).sin() * (y as f64 * 0.37).cos()
+                    + 35.0 * ((x + y) as f64 * 0.65).sin();
+                canvas[y * w + x] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        // Right half: gentle low-contrast contour features (amplitude ~10)
+        for y in 64..192 {
+            for x in 148..236 {
+                let v = 125.0 + 10.0 * (x as f64 * 0.19).sin() + 10.0 * (y as f64 * 0.23).cos();
+                canvas[y * w + x] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let (pts_flat, sizes, _, _) =
+            extract_sift_grid_bucketed(&canvas, w, h, 256, 0, 64, 10, |_| {}).unwrap();
+        let right_half_kps = pts_flat
+            .chunks_exact(2)
+            .filter(|pt| pt[0] >= 140.0 && pt[0] <= 240.0 && pt[1] >= 60.0 && pt[1] <= 196.0)
+            .count();
+        assert!(
+            right_half_kps >= 4,
+            "expected low-contrast right half keypoints to be preserved, got {right_half_kps} (total {})",
+            sizes.len()
+        );
     }
 }

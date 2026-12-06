@@ -206,8 +206,12 @@ pub fn spawn_tray_icon(ctx: egui::Context, tx: Sender<TrayEvent>) -> TrayHandle 
     let hwnd_setter = Arc::clone(&hwnd_out);
 
     std::thread::spawn(move || unsafe {
-        let Ok(hmod) = GetModuleHandleW(None) else {
-            return;
+        let hmod = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(e) => {
+                crate::log_error!("tray", "GetModuleHandleW thất bại: {e}");
+                return;
+            }
         };
         let hinstance = HINSTANCE(hmod.0);
         let class_name = wide_null("TeyvatMapTrayWindowClass");
@@ -219,9 +223,11 @@ pub fn spawn_tray_icon(ctx: egui::Context, tx: Sender<TrayEvent>) -> TrayHandle 
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        let _ = RegisterClassW(&wc);
+        if RegisterClassW(&wc) == 0 {
+            crate::log_warn!("tray", "RegisterClassW trả về 0 cho tray window");
+        }
 
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(window_name.as_ptr()),
@@ -234,8 +240,12 @@ pub fn spawn_tray_icon(ctx: egui::Context, tx: Sender<TrayEvent>) -> TrayHandle 
             None,
             Some(hinstance),
             None,
-        ) else {
-            return;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                crate::log_error!("tray", "CreateWindowExW thất bại cho tray window: {e}");
+                return;
+            }
         };
 
         hwnd_setter.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -244,7 +254,9 @@ pub fn spawn_tray_icon(ctx: egui::Context, tx: Sender<TrayEvent>) -> TrayHandle 
         let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr()));
         let hicon = load_tray_icon(hinstance);
         let nid = make_nid(hwnd, hicon);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            crate::log_warn!("tray", "Shell_NotifyIconW(NIM_ADD) trả về false");
+        }
 
         TRAY_STATE.with(|cell| {
             *cell.borrow_mut() = Some(TrayThreadState {

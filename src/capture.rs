@@ -779,7 +779,18 @@ impl ScreenCapturer {
             None => true,
         };
         if need_reinit {
-            self.duplicator = DxgiDuplicator::new_for_point(pt_x, pt_y).ok();
+            match DxgiDuplicator::new_for_point(pt_x, pt_y) {
+                Ok(dup) => self.duplicator = Some(dup),
+                Err(e) => {
+                    self.duplicator = None;
+                    crate::log_warn_throttled!(
+                        "capture",
+                        "dxgi_init",
+                        15,
+                        "Không khởi tạo được DXGI Duplicator tại ({pt_x},{pt_y}): {e}"
+                    );
+                }
+            }
         }
         let mut dxgi_err = None;
         if let Some(dup) = &mut self.duplicator {
@@ -856,6 +867,7 @@ impl LiveTracker {
             let mut session: Option<TrackingSession> = None;
             let mut last_status_ts = Instant::now() - Duration::from_secs(10);
             let mut scan_count = 0u64;
+            let mut had_lock = false;
 
             while run_flag.load(Ordering::Relaxed) {
                 let iter_start = Instant::now();
@@ -867,9 +879,15 @@ impl LiveTracker {
                 match capturer.capture_hud_roi() {
                     Ok(cap) => {
                         let locate_res = {
-                            let mut guard = locator
-                                .lock()
-                                .map_err(|_| "Locator mutex bị khóa.".to_string());
+                            let mut guard = locator.lock().map_err(|_| {
+                                crate::log_error_throttled!(
+                                    "tracker",
+                                    "mutex_poison",
+                                    5,
+                                    "Locator mutex bị poisoned"
+                                );
+                                "Locator mutex bị khóa.".to_string()
+                            });
                             match guard {
                                 Ok(ref mut loc) => loc.track_frame(
                                     &cap.mat,
@@ -883,6 +901,18 @@ impl LiveTracker {
 
                         match locate_res {
                             Ok(Some(res)) => {
+                                if !had_lock {
+                                    had_lock = true;
+                                    crate::log_info!(
+                                        "tracker",
+                                        "Đã khớp minimap: z0=({:.1}, {:.1}) [{} · {} · {}]",
+                                        res.x_z0,
+                                        res.y_z0,
+                                        res.stage,
+                                        cap.backend,
+                                        cap.source_label
+                                    );
+                                }
                                 let _ = tx.send(TrackerEvent::Located {
                                     result: res,
                                     source_label: format!("{} · {}", cap.backend, cap.source_label),
@@ -891,6 +921,30 @@ impl LiveTracker {
                                 ctx.request_repaint_of(bubble_viewport_id());
                             }
                             Ok(None) => {
+                                if had_lock {
+                                    had_lock = false;
+                                    crate::log_warn!(
+                                        "tracker",
+                                        "Mất dấu minimap sau frame #{scan_count} ({} · {} · {}x{} · max={})",
+                                        cap.backend,
+                                        cap.source_label,
+                                        cap.full_size.0,
+                                        cap.full_size.1,
+                                        cap.max_luma
+                                    );
+                                } else {
+                                    crate::log_warn_throttled!(
+                                        "tracker",
+                                        "no_match",
+                                        15,
+                                        "Chưa khớp minimap ({} · {} · {}x{} · max={})",
+                                        cap.backend,
+                                        cap.source_label,
+                                        cap.full_size.0,
+                                        cap.full_size.1,
+                                        cap.max_luma
+                                    );
+                                }
                                 if last_status_ts.elapsed() >= Duration::from_millis(500) {
                                     last_status_ts = Instant::now();
                                     let _ = tx.send(TrackerEvent::Status(format!(
@@ -901,6 +955,16 @@ impl LiveTracker {
                                 }
                             }
                             Err(err) => {
+                                had_lock = false;
+                                crate::log_error_throttled!(
+                                    "tracker",
+                                    "locate_err",
+                                    5,
+                                    "#{scan_count} Lỗi định vị ({} · {} · max={}): {err}",
+                                    cap.backend,
+                                    cap.source_label,
+                                    cap.max_luma
+                                );
                                 if last_status_ts.elapsed() >= Duration::from_millis(500) {
                                     last_status_ts = Instant::now();
                                     let _ = tx.send(TrackerEvent::Status(format!(
@@ -913,6 +977,13 @@ impl LiveTracker {
                         }
                     }
                     Err(err) => {
+                        had_lock = false;
+                        crate::log_error_throttled!(
+                            "capture",
+                            "capture_err",
+                            5,
+                            "#{scan_count} Lỗi capture: {err}"
+                        );
                         if last_status_ts.elapsed() >= Duration::from_millis(500) {
                             last_status_ts = Instant::now();
                             let _ = tx.send(TrackerEvent::Status(format!(

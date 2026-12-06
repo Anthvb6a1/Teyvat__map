@@ -1,18 +1,20 @@
 # Project Status
 
-- **Updated:** 2026-12-06 15:35
-- **Branch / Focus:** `main` — Chuyển renderer `eframe` sang `glow` (OpenGL) & tối ưu cache phân tầng theo chế độ bong bóng
+- **Updated:** 2026-12-06 22:20
+- **Branch / Focus:** `main` — Ẩn title bar & thử nghiệm nguồn bản đồ AppSample HD 2× (`src_test_HD/`, `teyvat_map_hd.exe`)
 
 ## Vừa làm xong
-- Khắc phục lỗi crash `egui-wgpu` (`Failed to create staging buffer for index data`): tắt `wgpu` mặc định, chuyển `eframe` sang backend `glow` trong [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml), đặt `renderer: eframe::Renderer::Glow` trong [src/main.rs](file:///d:/Teyvat__map/src/main.rs), và cập nhật chữ ký `on_exit(&mut self, _gl: Option<&eframe::glow::Context>)` trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
-- Khắc phục nháy map phân tầng khi zoom xa: tăng `underground_textures` lên `256` ở bản đồ chính ([src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs)), và chỉ thu gọn về `24` khi vào chế độ bong bóng (`enter_bubble_mode`) / khôi phục `256` khi mở lại bản đồ (`restore_from_bubble`) trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs).
-- Tối ưu **CPU & Capture** ([src/capture.rs](file:///d:/Teyvat__map/src/capture.rs), [src/main.rs](file:///d:/Teyvat__map/src/main.rs)): cache `HWND`, tái sử dụng GDI DIB, ưu tiên DXGI copy ROI `300×260` (tự fallback `PrintWindow`), `Condvar` + idle backoff, `opencv::core::set_num_threads(2)`, `[profile.release]` (`lto = "thin"`, `codegen-units = 1`).
-- Tối ưu **Locator 2A** & **GPU/VRAM/RAM UI** ([src/locator.rs](file:///d:/Teyvat__map/src/locator.rs), [src/underground_locator.rs](file:///d:/Teyvat__map/src/underground_locator.rs), [src/data.rs](file:///d:/Teyvat__map/src/data.rs), [src/bubble.rs](file:///d:/Teyvat__map/src/bubble.rs), [src/app.rs](file:///d:/Teyvat__map/src/app.rs)): Stationary Frame Diff, 1-pass `extract_minimap`, zero-alloc template scan, `UGIDX002`, `Arc` sharing, LRU cache texture, `SidebarStatsCache`.
-- Kiểm thử: `cargo test --release` (53 passed), `cargo build --release`, và `target\release\teyvat_map.exe --self-check` (`EXIT=0`).
+- Ẩn thanh tiêu đề cửa sổ mặc định Windows (`.with_decorations(false)`) trong [src/main.rs](file:///d:/Teyvat__map/src/main.rs) và build lại [target/release/teyvat_map.exe](file:///d:/Teyvat__map/target/release/teyvat_map.exe).
+- Tạo nhánh thử nghiệm độc lập `src_test_HD/` + binary `teyvat_map_hd` trong [Cargo.toml](file:///d:/Teyvat__map/Cargo.toml) (giữ nguyên `src/`):
+  - Tích hợp nguồn tile AppSample `v72-rc1` (`z = 10..15`, nét gấp 2× HoYoLAB ở `z = 15`), hệ tọa độ Y-up đã hiệu chuẩn (1,315 điểm SIFT, sai số trung vị ~0.57 px) trong [src_test_HD/config.rs](file:///d:/Teyvat__map/src_test_HD/config.rs), [src_test_HD/app.rs](file:///d:/Teyvat__map/src_test_HD/app.rs), [src_test_HD/bubble.rs](file:///d:/Teyvat__map/src_test_HD/bubble.rs).
+  - Tách cache đĩa riêng tại `%USERPROFILE%\.cache\teyvat_map\tiles_appsample\v72-rc1\` (`tile-{tx}_{ty}.jpg`) trong [src_test_HD/data.rs](file:///d:/Teyvat__map/src_test_HD/data.rs), chọn tầng theo HiDPI (`pixels_per_point`), bật mipmap (`TextureFilter::Linear`), tăng LRU `tile_textures` lên `360`.
+  - Kiểm thử & build `teyvat_map_hd`: `cargo test --release --bin teyvat_map_hd` (53 passed), `cargo build --release --bin teyvat_map_hd`.
+  - Prefetch sẵn toàn bộ **26,235** tile `.jpg` (`z = 10..15`, 78.10 MB, 0 lỗi) vào cache `tiles_appsample\v72-rc1\`.
+- (Trước đó) Chuyển `eframe` sang backend `glow`, tối ưu cache tầng ngầm, CPU/Capture (`DXGI` ROI + `PrintWindow`), Locator 2A & UI/VRAM.
 
 ## Đang dở / Vấn đề cần lưu ý
-- Chưa test tương tác GUI trực tiếp khi chạy/tele liên tục trong game thật giữa mặt đất và các tầng hầm chồng nhau.
-- Còn 7 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`, `src/underground_locator.rs`.
+- Chưa test tương tác GUI trực tiếp cho `teyvat_map_hd.exe` (độ khớp marker/tầng ngầm/Live Tracker) và khi chạy/tele liên tục trong game thật.
+- Còn cảnh báo `dead_code` cũ ở `config.rs`, `data.rs`, `locator.rs`, `underground_locator.rs`.
 
 ## Bước tiếp theo
-- Mở `target\release\teyvat_map.exe`, bật Live Tracker (`[L]`/`Ctrl+V`) và test thực tế trong game; nếu gặp lỗi định vị/capture/mạng, bấm nút Info -> `Mở log` để xem chi tiết trong `teyvat_map.log`.
+- Mở [target/release/teyvat_map_hd.exe](file:///d:/Teyvat__map/target/release/teyvat_map_hd.exe) kiểm tra thực tế độ nét, độ khớp marker/tầng ngầm và Live Tracker (`[L]`/`Ctrl+V`) trong game; nếu ổn sẽ gộp vào `src/` kèm tùy chọn chuyển đổi nguồn HoYoLAB ↔ AppSample HD.

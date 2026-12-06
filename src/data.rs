@@ -1,8 +1,8 @@
 use crate::config::{
-    anchors_cache_path, point_group_cache_path, point_images_cache_dir, tile_cache_dir,
+    anchors_cache_path, appsample_tile_cache_dir, point_group_cache_path, point_images_cache_dir,
     underground_marker_path, underground_overlays_cache_dir, API_ANCHORS, API_INFO,
-    API_POINT_GROUP, API_POINT_INFO, CACHE_TTL_SECS, FALLBACK_MAX_Z, FALLBACK_MIN_Z,
-    FALLBACK_TOTAL, FALLBACK_VERSION, MAP_ID, REFERER, TILE_BASE_FMT_PREFIX, TILE_FORMAT,
+    API_POINT_GROUP, API_POINT_INFO, APPSAMPLE_TILE_BASE, CACHE_TTL_SECS, FALLBACK_MAX_Z,
+    FALLBACK_MIN_Z, FALLBACK_TOTAL, FALLBACK_VERSION, MAP_ID, REFERER, TILE_BASE_FMT_PREFIX,
     UNDERGROUND_MARKER_URL, USER_AGENT,
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -1048,9 +1048,9 @@ pub fn load_or_fetch_underground_marker() -> Option<ColorImage> {
 }
 
 pub fn tile_cache_path(tx: i32, ty: i32, tz: i32) -> PathBuf {
-    tile_cache_dir()
+    appsample_tile_cache_dir()
         .join(tz.to_string())
-        .join(format!("{tx}_{ty}.{TILE_FORMAT}"))
+        .join(format!("tile-{tx}_{ty}.jpg"))
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1343,13 +1343,12 @@ impl AssetWorkerPool {
         }
     }
 
-    pub fn request_tile(&mut self, tx: i32, ty: i32, tz: i32, tile_base: &str) {
+    pub fn request_tile(&mut self, tx: i32, ty: i32, tz: i32, _tile_base: &str) {
         let key = (tx, ty, tz);
         if self.pending_tiles.contains(&key) || self.failed_tiles.contains(&key) {
             return;
         }
-        let z_str = format!("{}{}", if tz < 0 { "N" } else { "P" }, tz.abs());
-        let url = format!("{tile_base}{tx}_{ty}_{z_str}.{TILE_FORMAT}");
+        let url = format!("{APPSAMPLE_TILE_BASE}{tz}/tile-{tx}_{ty}.jpg");
         self.pending_tiles.insert(key);
         let _ = self.job_tx.send(AssetJob::Tile { tx, ty, tz, url });
     }

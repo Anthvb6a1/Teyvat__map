@@ -10,8 +10,8 @@
 | :--- | :--- | :--- | :--- |
 | Entry point & CLI | `src/main.rs`, `build.rs`, `app.rc` | - | Cờ `--no-cache`, `--index-dir`, `--self-check`, `--test-capture`, `--rebuild-index`; nhúng icon `.ico` vào `.exe` + cửa sổ (`icons/app_icon.*`); `windows_subsystem = "windows"` ở bản release |
 | Log lỗi & Panic hook | `src/logger.rs` | - | Ghi log xoay vòng (`logs/teyvat_map.log`, tối đa 5 MB + `.1`), `log_*_throttled!` chống spam, panic hook kèm backtrace, nút `Mở log` trong Debug HUD |
-| Cấu hình & Settings | `src/config.rs` | - | Hằng số (`API_POINT_INFO`), `UserSettings` (`scan_hz`, `auto_bubble`, `show_pinned_markers`, `pinned_marker_ids`, `route_node_count`, `route_label_ids`), `resolve_index_dir`, `log_dir`/`log_file_path` |
-| Dữ liệu bản đồ & Tiles | `src/data.rs`, `spot_kinds.json` | - | 90,298 markers / 719 loại điểm, 65 parent anchors, `PointInfo` + cache ảnh (`point_images/`), `MarkerIndex`, `AssetWorkerPool` tải/giải mã `.webp` |
+| Cấu hình & Settings | `src/config.rs` | - | Hằng số (`API_POINT_INFO`, `APPSAMPLE_*`), `UserSettings` (`scan_hz`, `auto_bubble`, `show_pinned_markers`, `pinned_marker_ids`, `route_node_count`, `route_label_ids`), `resolve_index_dir`, `appsample_tile_cache_dir`, `log_dir`/`log_file_path` |
+| Dữ liệu bản đồ & Tiles | `src/data.rs`, `spot_kinds.json` | - | 90,298 markers / 719 loại điểm, 65 parent anchors, `PointInfo` + cache ảnh (`point_images/`), `MarkerIndex`, `AssetWorkerPool` tải/giải mã tile AppSample `.jpg` (`v72-rc1`, `z=10..15`) |
 | Định vị minimap Hybrid 3 tầng | `src/locator.rs`, `src/underground_locator.rs` | `.ai/modules/locator.md` | Visual Odometry → Local Multi-Scale Template/SIFT (mặt đất & tầng ngầm lân cận) → Global SIFT+FLANN (`locator_index/`, `underground_index/`) |
 | Chụp màn hình & Live Tracker | `src/capture.rs` | `.ai/modules/locator.md` | 3 tầng `PrintWindow` (khi bắt được `HWND` game, không bị bong bóng che) → `DXGI` → `BitBlt`, tự nhận tiến trình `genshinimpact.exe`/`yuanshen.exe`, `LiveTracker` |
 | Chế độ bong bóng nổi (Chat-head) | `src/bubble.rs` | - | `SharedMapView`, `render_bubble_viewport`, viền vàng kép kiểu la bàn minimap + tick hướng Bắc, vẽ route điều hướng + mũi tên vành + menu chuột phải, Win32 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW` + `CreateEllipticRgn` |
@@ -28,7 +28,7 @@
 - `locator_index/` — Bộ index SIFT+FLANN (`index_meta.npz`, `flann.index`, `map_z1_gray.npy`, bị ignore trong Git).
 - `icons_data/` — Pin marker và icon cục bộ.
 - `spot_kinds.json` — Dữ liệu 90,298 markers & 719 loại điểm (~22.5 MB).
-- `%USERPROFILE%\.cache\teyvat_map\` — Cache runtime (tiles `.webp`, `anchors_cache.json.gz`, `user_settings.json`, `debug_last_roi.png`, `logs\teyvat_map.log`).
+- `%USERPROFILE%\.cache\teyvat_map\` — Cache runtime (`tiles_appsample\v72-rc1\` `.jpg`, `anchors_cache.json.gz`, `user_settings.json`, `debug_last_roi.png`, `logs\teyvat_map.log`).
 
 ## Lưu ý build & runtime (Windows)
 - Cần env: `OPENCV_INCLUDE_PATHS`, `OPENCV_LINK_PATHS`, `OPENCV_LINK_LIBS=opencv_world510`, `LIBCLANG_PATH`, và `PATH` chứa `cargo`, LLVM, OpenCV `vc16\bin` (chi tiết trong `README.md`).

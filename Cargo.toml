@@ -7,10 +7,6 @@ edition = "2021"
 name = "teyvat_map"
 path = "src/main.rs"
 
-[[bin]]
-name = "teyvat_map_hd"
-path = "src_test_HD/main.rs"
-
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = [
     "accesskit",

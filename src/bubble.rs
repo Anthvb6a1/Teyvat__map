@@ -1,5 +1,7 @@
 use crate::config::{
-    MARKER_PIN_TIP_Y, MAX_SCAN_HZ, MIN_SCAN_HZ, TILE_SIZE,
+    APPSAMPLE_MAX_Z, APPSAMPLE_MIN_Z, APPSAMPLE_ORIGIN_MX, APPSAMPLE_ORIGIN_MY,
+    APPSAMPLE_Z15_SCALE_X, APPSAMPLE_Z15_SCALE_Y, MARKER_PIN_TIP_Y, MAX_SCAN_HZ, MIN_SCAN_HZ,
+    TILE_SIZE,
 };
 use crate::data::{
     marker_matches_underground_filter, Marker, MarkerIndex, UndergroundData,
@@ -110,8 +112,8 @@ impl SharedMapView {
         Self {
             total_size: [16384.0, 16384.0],
             origin: [0.0, 0.0],
-            tile_min_z: -4,
-            tile_max_z: 0,
+            tile_min_z: APPSAMPLE_MIN_Z,
+            tile_max_z: APPSAMPLE_MAX_Z,
             center: [0.0, 0.0],
             player_pos: None,
             player_footprint_r: 0.0,
@@ -127,7 +129,7 @@ impl SharedMapView {
             markers: Arc::new(Vec::new()),
             marker_index: None,
             underground_data: Arc::new(UndergroundData::default()),
-            tile_textures: LruCache::new(NonZeroUsize::new(200).unwrap()),
+            tile_textures: LruCache::new(NonZeroUsize::new(360).unwrap()),
             underground_textures: LruCache::new(
                 NonZeroUsize::new(MAIN_UNDERGROUND_TEXTURE_CAP).unwrap(),
             ),
@@ -159,7 +161,7 @@ impl SharedMapView {
     ) -> Option<(&TextureHandle, Rect)> {
         for n in 1..=3 {
             let pz = tz - n;
-            if pz < self.tile_min_z - 1 {
+            if pz < self.tile_min_z {
                 break;
             }
             let factor = 1i32 << n;
@@ -168,7 +170,7 @@ impl SharedMapView {
             if self.tile_textures.contains(&(px, py, pz)) {
                 if let Some(tex) = self.tile_textures.peek(&(px, py, pz)) {
                     let fx = tx.rem_euclid(factor) as f32 / factor as f32;
-                    let fy = ty.rem_euclid(factor) as f32 / factor as f32;
+                    let fy = (factor - 1 - ty.rem_euclid(factor)) as f32 / factor as f32;
                     let step = 1.0 / factor as f32;
                     let uv = Rect::from_min_max(Pos2::new(fx, fy), Pos2::new(fx + step, fy + step));
                     return Some((tex, uv));
@@ -559,12 +561,15 @@ fn paint_bubble_contents(
     };
     let world_r = (base_r / st.bubble_zoom_factor).max(24.0);
     let s = bubble_r as f64 / world_r;
-    let zoom = s.max(1e-4).log2();
-    let tz = (zoom + 0.5)
+    let ppp = painter.ctx().pixels_per_point() as f64;
+    let tz = (14.0 + (s * ppp).max(1e-4).log2() + 0.5)
         .floor()
-        .clamp(st.tile_min_z as f64, st.tile_max_z as f64) as i32;
-    let tile_map_size = TILE_SIZE as f64 / 2.0f64.powi(tz);
-    let draw_size = (TILE_SIZE as f64 * 2.0f64.powf(zoom - tz as f64)) as f32;
+        .clamp(APPSAMPLE_MIN_Z as f64, APPSAMPLE_MAX_Z as f64) as i32;
+    let scale_pow = 2.0f64.powi(APPSAMPLE_MAX_Z - tz);
+    let tile_w = TILE_SIZE as f64 * scale_pow * APPSAMPLE_Z15_SCALE_X;
+    let tile_h = TILE_SIZE as f64 * scale_pow * APPSAMPLE_Z15_SCALE_Y;
+    let draw_w = (tile_w * s) as f32;
+    let draw_h = (tile_h * s) as f32;
     let [ox, oy] = st.origin;
 
     let left = world_center[0] - world_r;
@@ -572,14 +577,10 @@ fn paint_bubble_contents(
     let right = world_center[0] + world_r;
     let bottom = world_center[1] + world_r;
 
-    let tx_min = ((left + ox) / tile_map_size).floor().max(0.0) as i32;
-    let tx_max = ((right + ox) / tile_map_size).floor().max(0.0) as i32;
-    let ty_min = ((top + oy) / tile_map_size).floor().max(0.0) as i32;
-    let ty_max = ((bottom + oy) / tile_map_size).floor().max(0.0) as i32;
-    let max_tx = (st.total_size[0] / TILE_SIZE as f64 * 2.0f64.powi(tz)).ceil() as i32;
-    let max_ty = (st.total_size[1] / TILE_SIZE as f64 * 2.0f64.powi(tz)).ceil() as i32;
-    let tx_max = tx_max.min(max_tx);
-    let ty_max = ty_max.min(max_ty);
+    let vis_left = left.max(-ox);
+    let vis_right = right.min(st.total_size[0] - ox);
+    let vis_top = top.max(-oy);
+    let vis_bottom = bottom.min(st.total_size[1] - oy);
 
     let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     let tile_tint = if st.show_underground {
@@ -589,29 +590,37 @@ fn paint_bubble_contents(
     };
     let mut missing_tiles = Vec::new();
 
-    // Circularly mask tiles & markers by checking bounding distance or painting clipped quads.
-    // Note: egui::Painter clips cleanly to `clip_rect`, and the Win32 circular `SetWindowRgn` clips
-    // the outer perimeter to an exact smooth circle matching the yellow border!
-    for tx in tx_min..=tx_max {
-        for ty in ty_min..=ty_max {
-            let tile_mx = tx as f64 * tile_map_size - ox;
-            let tile_my = ty as f64 * tile_map_size - oy;
-            let sx = center_ui.x + ((tile_mx - world_center[0]) * s) as f32;
-            let sy = center_ui.y + ((tile_my - world_center[1]) * s) as f32;
-            let tile_rect = Rect::from_min_size(Pos2::new(sx, sy), Vec2::splat(draw_size + 0.75));
+    if vis_left < vis_right && vis_top < vis_bottom {
+        let tx_min = ((vis_left - APPSAMPLE_ORIGIN_MX) / tile_w).floor() as i32;
+        let tx_max = ((vis_right - APPSAMPLE_ORIGIN_MX) / tile_w).floor() as i32;
+        let ty_min = ((APPSAMPLE_ORIGIN_MY - vis_bottom) / tile_h).floor() as i32;
+        let ty_max = ((APPSAMPLE_ORIGIN_MY - vis_top) / tile_h).floor() as i32;
 
-            if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)).cloned() {
-                painter.image(tex.id(), tile_rect, full_uv, tile_tint);
-            } else {
-                let fb_info = st
-                    .load_tile_fallback(tx, ty, tz)
-                    .map(|(tex, uv)| (tex.id(), uv));
-                if let Some((tex_id, uv)) = fb_info {
-                    painter.image(tex_id, tile_rect, uv, tile_tint);
+        // Circularly mask tiles & markers by checking bounding distance or painting clipped quads.
+        // Note: egui::Painter clips cleanly to `clip_rect`, and the Win32 circular `SetWindowRgn` clips
+        // the outer perimeter to an exact smooth circle matching the yellow border!
+        for tx in tx_min..=tx_max {
+            for ty in ty_min..=ty_max {
+                let tile_mx = APPSAMPLE_ORIGIN_MX + tx as f64 * tile_w;
+                let tile_my_top = APPSAMPLE_ORIGIN_MY - (ty + 1) as f64 * tile_h;
+                let sx = center_ui.x + ((tile_mx - world_center[0]) * s) as f32;
+                let sy = center_ui.y + ((tile_my_top - world_center[1]) * s) as f32;
+                let tile_rect =
+                    Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(draw_w + 0.75, draw_h + 0.75));
+
+                if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)).cloned() {
+                    painter.image(tex.id(), tile_rect, full_uv, tile_tint);
                 } else {
-                    painter.rect_filled(tile_rect, CornerRadius::ZERO, theme::BG_PANEL);
+                    let fb_info = st
+                        .load_tile_fallback(tx, ty, tz)
+                        .map(|(tex, uv)| (tex.id(), uv));
+                    if let Some((tex_id, uv)) = fb_info {
+                        painter.image(tex_id, tile_rect, uv, tile_tint);
+                    } else {
+                        painter.rect_filled(tile_rect, CornerRadius::ZERO, theme::BG_PANEL);
+                    }
+                    missing_tiles.push((tx, ty, tz));
                 }
-                missing_tiles.push((tx, ty, tz));
             }
         }
     }

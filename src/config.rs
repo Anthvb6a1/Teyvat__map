@@ -17,6 +17,14 @@ pub const API_ANCHORS: &str = "https://sg-public-api-static.hoyolab.com/common/m
 pub const API_POINT_INFO: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v1/map/point/info";
 pub const API_POINT_GROUP: &str = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc/v2/map/point_group";
 pub const TILE_BASE_FMT_PREFIX: &str = "https://act-webstatic.hoyoverse.com/map_manage/map/";
+pub const APPSAMPLE_VERSION: &str = "v72-rc1";
+pub const APPSAMPLE_TILE_BASE: &str = "https://game-cdn.appsample.com/gim/map-teyvat/v72-rc1/";
+pub const APPSAMPLE_MIN_Z: i32 = 10;
+pub const APPSAMPLE_MAX_Z: i32 = 15;
+pub const APPSAMPLE_Z15_SCALE_X: f64 = 0.49981408;
+pub const APPSAMPLE_Z15_SCALE_Y: f64 = 0.49977256;
+pub const APPSAMPLE_ORIGIN_MX: f64 = -6087.4400;
+pub const APPSAMPLE_ORIGIN_MY: f64 = 2320.8329;
 pub const UNDERGROUND_MARKER_URL: &str =
     "https://webstatic.hoyoverse.com/upload/static-resource/2022/12/29/65eebf6b7a8b5f4a86302f4c0ac9deca_5775722703419134293.png";
 
@@ -188,6 +196,10 @@ pub fn cache_root() -> PathBuf {
 
 pub fn tile_cache_dir() -> PathBuf {
     cache_root().join(MAP_ID.to_string())
+}
+
+pub fn appsample_tile_cache_dir() -> PathBuf {
+    cache_root().join("tiles_appsample").join(APPSAMPLE_VERSION)
 }
 
 pub fn anchors_cache_path() -> PathBuf {

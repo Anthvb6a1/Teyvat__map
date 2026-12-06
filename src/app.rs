@@ -4,9 +4,10 @@ use crate::bubble::{
 use crate::capture::{find_genshin_target, LiveTracker, ScreenCapturer, TrackerEvent};
 use crate::config::{
     base_dir, cache_root, default_cache_index_dir, load_user_settings, resolve_index_dir,
-    save_user_settings, tile_cache_dir, UserSettings, MARKER_PIN_ICON_CENTER_Y,
-    MARKER_PIN_ICON_SCALE, MARKER_PIN_TIP_Y, MARKER_SCALE, MAX_SCAN_HZ, MIN_SCAN_HZ, TILE_SIZE,
-    UNDERGROUND_MARKER_ICON_CENTER_Y, UNDERGROUND_MARKER_ICON_SCALE,
+    save_user_settings, tile_cache_dir, UserSettings, APPSAMPLE_MAX_Z, APPSAMPLE_MIN_Z,
+    APPSAMPLE_ORIGIN_MX, APPSAMPLE_ORIGIN_MY, APPSAMPLE_Z15_SCALE_X, APPSAMPLE_Z15_SCALE_Y,
+    MARKER_PIN_ICON_CENTER_Y, MARKER_PIN_ICON_SCALE, MARKER_PIN_TIP_Y, MARKER_SCALE, MAX_SCAN_HZ,
+    MIN_SCAN_HZ, TILE_SIZE, UNDERGROUND_MARKER_ICON_CENTER_Y, UNDERGROUND_MARKER_ICON_SCALE,
 };
 use crate::data::{
     area_name, area_sort_key, fetch_anchors, fetch_map_meta, fetch_or_load_point_image,
@@ -860,8 +861,8 @@ impl TeyvatMapApp {
                     if let Ok(mut st) = self.shared.lock() {
                         st.total_size = meta.total_size;
                         st.origin = meta.origin;
-                        st.tile_min_z = meta.min_zoom;
-                        st.tile_max_z = meta.max_zoom;
+                        st.tile_min_z = APPSAMPLE_MIN_Z;
+                        st.tile_max_z = APPSAMPLE_MAX_Z;
                     }
                     // If spot_kinds already loaded and origin was [0,0], compute auto-origin
                     if self.spots_loaded && meta.origin == [0.0, 0.0] && !self.markers.is_empty() {
@@ -1108,7 +1109,12 @@ impl TeyvatMapApp {
                         let tex = ctx.load_texture(
                             format!("tile_{tz}_{tx}_{ty}"),
                             ci,
-                            TextureOptions::LINEAR,
+                            TextureOptions {
+                                magnification: egui::TextureFilter::Linear,
+                                minification: egui::TextureFilter::Linear,
+                                mipmap_mode: Some(egui::TextureFilter::Linear),
+                                ..Default::default()
+                            },
                         );
                         if let Ok(mut st) = self.shared.lock() {
                             st.tile_textures.put(key, tex);
@@ -2667,12 +2673,16 @@ impl TeyvatMapApp {
                 // Render tiles
                 let painter = ui.painter_at(rect);
                 let s = 2.0f64.powf(self.zoom);
-                let tz = (self.zoom + 0.5)
+                let ppp = ctx.pixels_per_point() as f64;
+                let tz = (14.0 + (s * ppp).max(1e-4).log2() + 0.5)
                     .floor()
-                    .clamp(self.meta.min_zoom as f64, self.meta.max_zoom as f64)
+                    .clamp(APPSAMPLE_MIN_Z as f64, APPSAMPLE_MAX_Z as f64)
                     as i32;
-                let tile_map_size = TILE_SIZE as f64 / 2.0f64.powi(tz);
-                let draw_size = (TILE_SIZE as f64 * 2.0f64.powf(self.zoom - tz as f64)) as f32;
+                let scale_pow = 2.0f64.powi(APPSAMPLE_MAX_Z - tz);
+                let tile_w = TILE_SIZE as f64 * scale_pow * APPSAMPLE_Z15_SCALE_X;
+                let tile_h = TILE_SIZE as f64 * scale_pow * APPSAMPLE_Z15_SCALE_Y;
+                let draw_w = (tile_w * s) as f32;
+                let draw_h = (tile_h * s) as f32;
                 let [ox, oy] = self.meta.origin;
                 let hw = rect.width() as f64 / (2.0 * s);
                 let hh = rect.height() as f64 / (2.0 * s);
@@ -2681,16 +2691,11 @@ impl TeyvatMapApp {
                 let right = self.center[0] + hw;
                 let bottom = self.center[1] + hh;
 
-                let tx_min = ((left + ox) / tile_map_size).floor().max(0.0) as i32;
-                let tx_max = ((right + ox) / tile_map_size).floor().max(0.0) as i32;
-                let ty_min = ((top + oy) / tile_map_size).floor().max(0.0) as i32;
-                let ty_max = ((bottom + oy) / tile_map_size).floor().max(0.0) as i32;
-                let max_tx = (self.meta.total_size[0] / TILE_SIZE as f64 * 2.0f64.powi(tz)).ceil() as i32;
-                let max_ty = (self.meta.total_size[1] / TILE_SIZE as f64 * 2.0f64.powi(tz)).ceil() as i32;
-                let tx_max = tx_max.min(max_tx);
-                let ty_max = ty_max.min(max_ty);
+                let vis_left = left.max(-ox);
+                let vis_right = right.min(self.meta.total_size[0] - ox);
+                let vis_top = top.max(-oy);
+                let vis_bottom = bottom.min(self.meta.total_size[1] - oy);
 
-                let count = ((tx_max - tx_min + 1).max(0) * (ty_max - ty_min + 1).max(0)) as usize;
                 let mut drawn = 0usize;
                 let mut missing = 0usize;
                 let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -2701,45 +2706,55 @@ impl TeyvatMapApp {
                     Color32::WHITE
                 };
 
-                if count <= 600 {
-                    let mut missing_tile_reqs: Vec<(i32, i32, i32)> = Vec::new();
-                    if let Ok(mut st) = self.shared.lock() {
-                        for tx in tx_min..=tx_max {
-                            for ty in ty_min..=ty_max {
-                                let tile_mx = tx as f64 * tile_map_size - ox;
-                                let tile_my = ty as f64 * tile_map_size - oy;
-                                let sx = rect.left() + ((tile_mx - left) * s) as f32;
-                                let sy = rect.top() + ((tile_my - top) * s) as f32;
-                                let tile_rect = Rect::from_min_size(
-                                    Pos2::new(sx, sy),
-                                    Vec2::splat(draw_size + 0.75),
-                                );
+                if vis_left < vis_right && vis_top < vis_bottom {
+                    let tx_min = ((vis_left - APPSAMPLE_ORIGIN_MX) / tile_w).floor() as i32;
+                    let tx_max = ((vis_right - APPSAMPLE_ORIGIN_MX) / tile_w).floor() as i32;
+                    let ty_min = ((APPSAMPLE_ORIGIN_MY - vis_bottom) / tile_h).floor() as i32;
+                    let ty_max = ((APPSAMPLE_ORIGIN_MY - vis_top) / tile_h).floor() as i32;
 
-                                if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)) {
-                                    painter.image(tex.id(), tile_rect, full_uv, tile_tint);
-                                    drawn += 1;
-                                } else {
-                                    let fb = st
-                                        .load_tile_fallback(tx, ty, tz)
-                                        .map(|(tex, uv)| (tex.id(), uv));
-                                    if let Some((tex_id, uv)) = fb {
-                                        painter.image(tex_id, tile_rect, uv, tile_tint);
+                    let count =
+                        ((tx_max - tx_min + 1).max(0) * (ty_max - ty_min + 1).max(0)) as usize;
+                    if count <= 600 {
+                        let mut missing_tile_reqs: Vec<(i32, i32, i32)> = Vec::new();
+                        if let Ok(mut st) = self.shared.lock() {
+                            for tx in tx_min..=tx_max {
+                                for ty in ty_min..=ty_max {
+                                    let tile_mx = APPSAMPLE_ORIGIN_MX + tx as f64 * tile_w;
+                                    let tile_my_top =
+                                        APPSAMPLE_ORIGIN_MY - (ty + 1) as f64 * tile_h;
+                                    let sx = rect.left() + ((tile_mx - left) * s) as f32;
+                                    let sy = rect.top() + ((tile_my_top - top) * s) as f32;
+                                    let tile_rect = Rect::from_min_size(
+                                        Pos2::new(sx, sy),
+                                        Vec2::new(draw_w + 0.75, draw_h + 0.75),
+                                    );
+
+                                    if let Some(tex) = st.tile_textures.get(&(tx, ty, tz)) {
+                                        painter.image(tex.id(), tile_rect, full_uv, tile_tint);
                                         drawn += 1;
                                     } else {
-                                        painter.rect_filled(
-                                            tile_rect,
-                                            CornerRadius::ZERO,
-                                            theme::BG_PANEL,
-                                        );
-                                        missing += 1;
+                                        let fb = st
+                                            .load_tile_fallback(tx, ty, tz)
+                                            .map(|(tex, uv)| (tex.id(), uv));
+                                        if let Some((tex_id, uv)) = fb {
+                                            painter.image(tex_id, tile_rect, uv, tile_tint);
+                                            drawn += 1;
+                                        } else {
+                                            painter.rect_filled(
+                                                tile_rect,
+                                                CornerRadius::ZERO,
+                                                theme::BG_PANEL,
+                                            );
+                                            missing += 1;
+                                        }
+                                        missing_tile_reqs.push((tx, ty, tz));
                                     }
-                                    missing_tile_reqs.push((tx, ty, tz));
                                 }
                             }
                         }
-                    }
-                    for (tx, ty, tz) in missing_tile_reqs {
-                        self.assets.request_tile(tx, ty, tz, &tile_base);
+                        for (tx, ty, tz) in missing_tile_reqs {
+                            self.assets.request_tile(tx, ty, tz, &tile_base);
+                        }
                     }
                 }
 
@@ -3048,8 +3063,8 @@ impl TeyvatMapApp {
                         min_zoom: self.min_zoom_ui,
                         max_zoom: self.max_zoom_ui,
                         tile_z: tz,
-                        tile_min_z: self.meta.min_zoom,
-                        tile_max_z: self.meta.max_zoom,
+                        tile_min_z: APPSAMPLE_MIN_Z,
+                        tile_max_z: APPSAMPLE_MAX_Z,
                         drawn_tiles: drawn,
                         missing_tiles: missing,
                         cached_tiles,

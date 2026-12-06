@@ -89,6 +89,7 @@ fn main() -> eframe::Result<()> {
     let settings = load_user_settings();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Teyvat Interactive Map Viewer")
+        .with_decorations(false)
         .with_min_inner_size([960.0, 600.0]);
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/app_icon.png")) {

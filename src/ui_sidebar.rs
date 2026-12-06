@@ -483,10 +483,15 @@ fn draw_hoyomap_sync_controls(
     ui.horizontal(|ui| {
         let gap = ui.spacing().item_spacing.x;
         let total_w = ui.available_width();
-        let cookie_w = 74.0;
-        let sync_w = (total_w - cookie_w - gap).max(120.0);
+        let cookie_w = 64.0;
+        let clear_w = 88.0;
+        let sync_w = if state.hoyomap_has_cookie {
+            (total_w - cookie_w - clear_w - 2.0 * gap).max(108.0)
+        } else {
+            (total_w - cookie_w - gap).max(120.0)
+        };
         let sync_label = if state.hoyomap_sync_busy {
-            "Đang sync HoYoMap..."
+            "Đang sync..."
         } else {
             "Sync HoYoMap"
         };
@@ -527,6 +532,23 @@ fn draw_hoyomap_sync_controls(
         .clicked()
         {
             *state.hoyomap_cookie_editor_open = !*state.hoyomap_cookie_editor_open;
+        }
+
+        if state.hoyomap_has_cookie
+            && action_button(
+                ui,
+                "Xóa Cookie",
+                false,
+                false,
+                Vec2::new(clear_w, 26.0),
+                !state.hoyomap_sync_busy,
+            )
+            .on_hover_text(
+                "Xóa file Cookie HoYoLAB đã lưu trên máy (giữ nguyên các điểm đã sync về app)",
+            )
+            .clicked()
+        {
+            actions.push(SidebarAction::ClearHoyomapCookie);
         }
     });
 
@@ -2089,7 +2111,7 @@ mod tests {
                     total_labels_count: 1,
                     show_pinned_markers: true,
                     pinned_markers_count: 2,
-                    hoyomap_has_cookie: false,
+                    hoyomap_has_cookie: badge_state == LocatorBadgeState::Live,
                     hoyomap_sync_busy: false,
                     hoyomap_cookie_editor_open: &mut hoyomap_cookie_editor_open,
                     hoyomap_cookie_input: &mut hoyomap_cookie_input,

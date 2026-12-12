@@ -1302,3 +1302,100 @@ impl Drop for LiveTracker {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_roi_size_scales_and_clamps() {
+        assert_eq!(compute_roi_size(1920, 1080), (300, 260));
+        assert_eq!(compute_roi_size(3840, 2160), (600, 520));
+        // Ultrawide 2560x1080 is limited by height scale 1.0
+        assert_eq!(compute_roi_size(2560, 1080), (300, 260));
+        // Small 640x360 clamps up to minimum 200x200
+        assert_eq!(compute_roi_size(640, 360), (200, 200));
+        // Tiny frame clamps to frame bounds
+        assert_eq!(compute_roi_size(150, 120), (150, 120));
+    }
+
+    #[test]
+    fn f16_to_f32_decodes_zero_normal_subnormal_inf_nan() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert!(f16_to_f32(0x8000).is_sign_negative() && f16_to_f32(0x8000) == 0.0);
+        assert!((f16_to_f32(0x3C00) - 1.0).abs() < 1e-6);
+        assert!((f16_to_f32(0xC000) - (-2.0)).abs() < 1e-6);
+        // Smallest positive subnormal: 2^-24
+        let sub = f16_to_f32(0x0001);
+        assert!((sub - 2.0f32.powi(-24)).abs() < 1e-10);
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7C00).is_sign_positive());
+        assert!(f16_to_f32(0xFC00).is_infinite() && f16_to_f32(0xFC00).is_sign_negative());
+        assert!(f16_to_f32(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn linear_to_srgb_u8_handles_clamping_and_gamma() {
+        assert_eq!(linear_to_srgb_u8(-1.0), 0);
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        assert_eq!(linear_to_srgb_u8(2.5), 255);
+        // Linear segment <= 0.0031308
+        assert_eq!(linear_to_srgb_u8(0.002), 7);
+        // Gamma segment: 0.5^(1/2.4)*1.055 - 0.055 ≈ 0.7353 -> ~188
+        let mid = linear_to_srgb_u8(0.5);
+        assert!((186..=190).contains(&mid), "mid={mid}");
+    }
+
+    #[test]
+    fn rects_intersect_checks_overlap_edges_and_disjoint() {
+        assert!(rects_intersect([0, 0, 100, 100], [50, 50, 150, 150]));
+        assert!(rects_intersect([0, 0, 100, 100], [20, 20, 40, 40]));
+        // Touching edges do not overlap
+        assert!(!rects_intersect([0, 0, 100, 100], [100, 0, 200, 100]));
+        assert!(!rects_intersect([0, 0, 100, 100], [0, 100, 100, 200]));
+        assert!(!rects_intersect([0, 0, 10, 10], [20, 20, 30, 30]));
+    }
+
+    #[test]
+    fn mat_max_luma_and_alloc_bgr_mat_work_correctly() {
+        let empty = Mat::default();
+        assert_eq!(mat_max_luma(&empty), 0);
+
+        let mut mat = alloc_bgr_mat(16, 12).unwrap();
+        assert_eq!(mat.cols(), 16);
+        assert_eq!(mat.rows(), 12);
+        assert_eq!(mat_max_luma(&mat), 0);
+
+        {
+            let bytes = mat.data_bytes_mut().unwrap();
+            // Set R channel only on pixel 5
+            bytes[5 * 3 + 2] = 197;
+        }
+        assert_eq!(mat_max_luma(&mat), 197);
+
+        {
+            let bytes = mat.data_bytes_mut().unwrap();
+            bytes[0] = 252;
+        }
+        assert_eq!(mat_max_luma(&mat), 252);
+
+        let t_none = CaptureTarget {
+            hwnd_raw: 0,
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+            label: "none".into(),
+            win_left: 0,
+            win_top: 0,
+            win_width: 100,
+            win_height: 100,
+        };
+        assert!(t_none.hwnd().is_none());
+        let t_some = CaptureTarget {
+            hwnd_raw: 0x1234,
+            ..t_none
+        };
+        assert!(t_some.hwnd().is_some());
+    }
+}

@@ -1178,4 +1178,278 @@ mod tests {
         assert_eq!(&kept[..24], &(16..40).collect::<Vec<_>>()[..]);
         assert_eq!(&kept[24..], &[40, 41, 42, 43, 44]);
     }
+
+    #[test]
+    fn fingerprint_and_cache_roundtrip_detect_corruption_and_changes() {
+        let dir = std::env::temp_dir().join(format!("teyvat_ug_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("100_a.png");
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 120, 160, 255]));
+        img.save(&p1).unwrap();
+
+        let fl1 = UndergroundFloor {
+            floor_id: 100,
+            group_id: 1,
+            depth: 1,
+            floor_name: "Test".into(),
+            floor_name_short: "B1".into(),
+            overlay_url: "https://example.com/100.png".into(),
+            l_x: 0.0,
+            l_y: 0.0,
+            r_x: 64.0,
+            r_y: 64.0,
+        };
+        let mut paths = HashMap::new();
+        paths.insert(100, p1.clone());
+
+        let fp1 = compute_underground_fingerprint(&[fl1.clone()], &paths);
+        assert_eq!(fp1, compute_underground_fingerprint(&[fl1.clone()], &paths));
+
+        let mut fl2 = fl1.clone();
+        fl2.r_x = 128.0;
+        let fp2 = compute_underground_fingerprint(&[fl2], &paths);
+        assert_ne!(fp1, fp2);
+
+        // Build tiny synthetic FLANN index and verify save/load roundtrip
+        let n_kp = 6usize;
+        let mut desc_mat =
+            Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0)).unwrap();
+        let mut desc_flat = vec![0.0f32; n_kp * 128];
+        for r in 0..n_kp {
+            desc_flat[r * 128 + r] = 1.0;
+        }
+        {
+            let dst = desc_mat.data_bytes_mut().unwrap();
+            for (c, &v) in dst.chunks_exact_mut(4).zip(desc_flat.iter()) {
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let kd = flann::KDTreeIndexParams::new(2).unwrap();
+        let params: flann::IndexParams = kd.into();
+        let flann_idx =
+            flann::Index::new(&desc_mat, &params, flann::flann_distance_t::FLANN_DIST_EUCLIDEAN)
+                .unwrap();
+
+        let meta_path = dir.join("ug_meta.bin");
+        let flann_path = dir.join("ug_flann.index");
+        let pts = vec![[10.0, 10.0]; n_kp];
+        let fidx = vec![0u32; n_kp];
+        let sizes = vec![4.0f32; n_kp];
+        let angles = vec![0.0f32; n_kp];
+        save_cached_index(
+            &meta_path,
+            &flann_path,
+            fp1,
+            &pts,
+            &fidx,
+            &sizes,
+            &angles,
+            &desc_flat,
+            &flann_idx,
+        )
+        .unwrap();
+
+        let loaded = load_cached_index(&meta_path, &flann_path, fp1).unwrap();
+        assert_eq!(loaded.pts_local.len(), n_kp);
+        assert!(load_cached_index(&meta_path, &flann_path, fp2).is_err());
+
+        // Corrupt magic
+        let mut raw = std::fs::read(&meta_path).unwrap();
+        raw[0] = b'X';
+        std::fs::write(&meta_path, &raw).unwrap();
+        assert!(load_cached_index(&meta_path, &flann_path, fp1).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_multi_floor_global_sift_and_nearby_switch() {
+        let dir = std::env::temp_dir().join(format!("teyvat_ug_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_floor_png = |path: &Path, w: u32, h: u32, freq_x: f64, freq_y: f64| {
+            let mut img = image::RgbaImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = x as f64 - w as f64 * 0.5;
+                    let dy = y as f64 - h as f64 * 0.5;
+                    let inside = (dx * dx + dy * dy).sqrt() <= (w.min(h) as f64 * 0.45);
+                    if !inside {
+                        img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                        continue;
+                    }
+                    let v = 130.0
+                        + 55.0 * (x as f64 * freq_x + (y as f64 * 0.05).sin()).sin()
+                        + 45.0 * (y as f64 * freq_y - (x as f64 * 0.04).cos()).cos()
+                        + 30.0 * ((x as f64 + y as f64) * 0.23).sin();
+                    let u = v.round().clamp(10.0, 245.0) as u8;
+                    img.put_pixel(x, y, image::Rgba([u, u, u, 255]));
+                }
+            }
+            img.save(path).unwrap();
+        };
+
+        let p1 = dir.join("f101.png");
+        let p2 = dir.join("f102.png");
+        make_floor_png(&p1, 320, 320, 0.14, 0.18);
+        make_floor_png(&p2, 320, 320, 0.27, 0.31);
+
+        let floors = vec![
+            UndergroundFloor {
+                floor_id: 101,
+                group_id: 1,
+                depth: 1,
+                floor_name: "Tầng 1".into(),
+                floor_name_short: "B1".into(),
+                overlay_url: "https://example.com/101.png".into(),
+                l_x: -1000.0,
+                l_y: -1000.0,
+                r_x: -680.0,
+                r_y: -680.0,
+            },
+            UndergroundFloor {
+                floor_id: 102,
+                group_id: 1,
+                depth: 2,
+                floor_name: "Tầng 2".into(),
+                floor_name_short: "B2".into(),
+                overlay_url: "https://example.com/102.png".into(),
+                l_x: -1000.0,
+                l_y: -1000.0,
+                r_x: -680.0,
+                r_y: -680.0,
+            },
+        ];
+        let mut floor_idx_by_id = HashMap::new();
+        floor_idx_by_id.insert(101, 0);
+        floor_idx_by_id.insert(102, 1);
+        let mut overlay_paths = HashMap::new();
+        overlay_paths.insert(101, p1.clone());
+        overlay_paths.insert(102, p2.clone());
+
+        let sift = SIFT::create(1000, 3, 0.015, 10.0, 1.6, false).unwrap();
+        // Build index in memory for these 2 floors
+        let mut pts_local = Vec::new();
+        let mut floor_indices = Vec::new();
+        let mut sizes = Vec::new();
+        let mut angles = Vec::new();
+        let mut desc_flat = Vec::new();
+        for (fi, fl) in floors.iter().enumerate() {
+            let (gray, mask) = load_floor_gray_and_mask(fl, &overlay_paths[&fl.floor_id]).unwrap();
+            let mut kps = Vector::<KeyPoint>::new();
+            let mut des = Mat::default();
+            let mut s = SIFT::create(0, 3, 0.015, 10.0, 1.6, false).unwrap();
+            s.detect_and_compute(&gray, &mask, &mut kps, &mut des, false).unwrap();
+            let mut des_f32 = Mat::default();
+            des.convert_to(&mut des_f32, CV_32F, 1.0, 0.0).unwrap();
+            let raw = des_f32.data_bytes().unwrap();
+            for idx in 0..kps.len() {
+                let kp = kps.get(idx).unwrap();
+                pts_local.push([kp.pt().x, kp.pt().y]);
+                floor_indices.push(fi as u32);
+                sizes.push(kp.size());
+                angles.push(kp.angle());
+                let row = &raw[idx * 128 * 4..(idx + 1) * 128 * 4];
+                for c in row.chunks_exact(4) {
+                    desc_flat.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+        }
+        let n_kp = pts_local.len();
+        let mut desc_mat =
+            Mat::new_rows_cols_with_default(n_kp as i32, 128, CV_32FC1, Scalar::all(0.0)).unwrap();
+        {
+            let dst = desc_mat.data_bytes_mut().unwrap();
+            for (c, &v) in dst.chunks_exact_mut(4).zip(desc_flat.iter()) {
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let kd = flann::KDTreeIndexParams::new(4).unwrap();
+        let params: flann::IndexParams = kd.into();
+        let flann_idx =
+            flann::Index::new(&desc_mat, &params, flann::flann_distance_t::FLANN_DIST_EUCLIDEAN)
+                .unwrap();
+
+        let mut ug_loc = UndergroundLocator {
+            floors,
+            floor_idx_by_id,
+            overlay_paths,
+            gray_cache: LruCache::new(NonZeroUsize::new(12).unwrap()),
+            index: Some(UndergroundFlannIndex {
+                flann: flann_idx,
+                descriptors: desc_mat,
+                pts_local,
+                floor_indices,
+                sizes,
+                angles,
+            }),
+            sift,
+        };
+
+        // Synthesize query crop from floor 102 around local (160, 160) -> map (-840, -840)
+        // at scale_z0 = 0.833 (crop 142x142 -> resize to 170x170 with r = 85) so both global SIFT and local scales match.
+        let (f2_gray, _) = load_floor_gray_and_mask(&ug_loc.floors[1], &p2).unwrap();
+        let patch_side = (170.0f64 * 0.833).round() as i32;
+        let half = patch_side / 2;
+        let crop_roi = Mat::roi(
+            &f2_gray,
+            opencv::core::Rect::new(160 - half, 160 - half, patch_side, patch_side),
+        )
+        .unwrap();
+        let mut crop_resized = Mat::default();
+        imgproc::resize(
+            &crop_roi,
+            &mut crop_resized,
+            Size::new(170, 170),
+            0.0,
+            0.0,
+            imgproc::INTER_LINEAR,
+        )
+        .unwrap();
+        let mut mask_u8 =
+            Mat::new_rows_cols_with_default(170, 170, CV_8UC1, Scalar::all(0.0)).unwrap();
+        {
+            let mb = mask_u8.data_bytes_mut().unwrap();
+            for y in 0..170i32 {
+                for x in 0..170i32 {
+                    let d2 = (x - 85).pow(2) + (y - 85).pow(2);
+                    if (18 * 18..=83 * 83).contains(&d2) {
+                        mb[(y * 170 + x) as usize] = 255;
+                    }
+                }
+            }
+        }
+        let ex = ExtractedMinimap {
+            crop_gray: crop_resized,
+            mask_u8,
+            center: (85, 85),
+            r_in: 85,
+            r: 85,
+            mode: "cropped_minimap".into(),
+            has_cyan_arrow: true,
+        };
+
+        // Case 1: global SIFT+FLANN must pick floor 102 over overlapping floor 101
+        let (mx, my, _, _, _, _, _, hit) = ug_loc
+            .locate_global(&ex, 64)
+            .unwrap()
+            .expect("global underground locate should succeed");
+        assert_eq!(hit.floor_id, 102);
+        assert!((mx - (-840.0)).abs() < 4.0, "mx={mx}");
+        assert!((my - (-840.0)).abs() < 4.0, "my={my}");
+
+        // Case 2: locate_local_nearby excluding 101 switches to 102
+        let (nmx, nmy, _, _, nhit) = ug_loc
+            .locate_local_nearby(&ex, (-832.0, -848.0), Some(101), 48, 0.55)
+            .unwrap()
+            .expect("nearby switch should find floor 102");
+        assert_eq!(nhit.floor_id, 102);
+        assert!((nmx - (-840.0)).abs() < 2.0);
+        assert!((nmy - (-840.0)).abs() < 2.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

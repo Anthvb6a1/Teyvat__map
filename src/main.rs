@@ -11,6 +11,7 @@ mod logger;
 mod route;
 mod theme;
 mod tray;
+mod ui_assets;
 mod ui_overlay;
 mod ui_sidebar;
 mod underground_locator;

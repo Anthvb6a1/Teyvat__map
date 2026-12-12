@@ -1814,7 +1814,7 @@ mod tests {
             total_initial_nodes: 2,
         };
         let pinned = HashSet::new();
-        let output = ctx.run_ui(eframe::egui::RawInput::default(), |ctx| {
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ctx| {
             eframe::egui::CentralPanel::default().show(ctx, |ui| {
                 let style = RoutePaintStyle {
                     clip_circle: Some((Pos2::new(110.0, 110.0), 100.0)),
@@ -1833,6 +1833,186 @@ mod tests {
                 );
             });
         });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn active_route_progress_teleport_completion_and_distances_work() {
+        let mut route = ActiveRoute {
+            nodes: vec![
+                tp_node(9001, TELEPORT_WAYPOINT_LABEL_ID, 100.0, 0.0),
+                node(1, 130.0, 0.0),
+                node(2, 130.0, 40.0),
+            ],
+            total_initial_nodes: 3,
+        };
+        let mut pinned = HashSet::new();
+
+        assert_eq!(route.item_count(), 2);
+        assert_eq!(route.teleport_count(), 1);
+        assert_eq!(route.completed_count(&pinned), 0);
+        assert_eq!(route.completed_item_count(&pinned), 0);
+        assert!(!route.is_completed(&pinned));
+        assert_eq!(route.next_target(&pinned).unwrap().0, 1);
+
+        // Teleport not completed when player is outside arrival radius
+        assert!(!route.auto_complete_teleport_at([0.0, 0.0], &pinned, 30.0));
+        // Inside exact boundary completes teleport
+        assert!(route.auto_complete_teleport_at([70.0, 0.0], &pinned, 30.0));
+        assert_eq!(route.completed_count(&pinned), 1);
+        assert_eq!(route.completed_item_count(&pinned), 0);
+
+        // Next target is now item node 1 (order 2)
+        assert_eq!(route.next_target(&pinned).unwrap().0, 2);
+        // Non-teleport cannot be completed via complete_next_teleport
+        assert!(!route.complete_next_teleport(&pinned));
+
+        let d_next = route.distance_to_next(Some([100.0, 0.0]), &pinned).unwrap();
+        assert!((d_next - 30.0).abs() < 1e-6);
+        let rem_len = route.remaining_path_length(Some([100.0, 0.0]), &pinned);
+        assert!((rem_len - 70.0).abs() < 1e-6);
+        let rem_no_player = route.remaining_path_length(None, &pinned);
+        assert!((rem_no_player - 40.0).abs() < 1e-6);
+
+        pinned.insert(1);
+        pinned.insert(2);
+        assert!(route.is_completed(&pinned));
+        assert_eq!(route.remaining_path_length(Some([0.0, 0.0]), &pinned), 0.0);
+        assert!(route.distance_to_next(Some([0.0, 0.0]), &pinned).is_none());
+    }
+
+    #[test]
+    fn count_route_teleports_and_visible_unpinned_respect_filters() {
+        let markers = vec![
+            Marker {
+                id: 1,
+                label_id: TELEPORT_WAYPOINT_LABEL_ID,
+                x: 0.0,
+                y: 0.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+            Marker {
+                id: 2,
+                label_id: STATUE_OF_SEVEN_LABEL_ID,
+                x: 10.0,
+                y: 10.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+            Marker {
+                id: 3,
+                label_id: 29,
+                x: 20.0,
+                y: 20.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+            Marker {
+                id: 4,
+                label_id: 29,
+                x: 30.0,
+                y: 30.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+            Marker {
+                id: 5,
+                label_id: 29,
+                x: 40.0,
+                y: 40.0,
+                area_id: 2,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+        ];
+        let areas = HashSet::from([1]);
+        let depths = HashMap::new();
+        assert_eq!(
+            count_route_teleports(&markers, &areas, false, 1, &depths),
+            (1, 1)
+        );
+        assert_eq!(
+            count_route_teleports(&markers, &HashSet::new(), false, 1, &depths),
+            (0, 0)
+        );
+
+        let visible_labels = HashSet::from([29]);
+        let pinned = HashSet::from([4]);
+        let counts = count_visible_unpinned_by_label(
+            &markers,
+            true,
+            &visible_labels,
+            &areas,
+            &pinned,
+            false,
+            1,
+            &depths,
+        );
+        assert_eq!(counts.get(&29), Some(&1));
+
+        let hidden = count_visible_unpinned_by_label(
+            &markers,
+            false,
+            &visible_labels,
+            &areas,
+            &pinned,
+            false,
+            1,
+            &depths,
+        );
+        assert!(hidden.is_empty());
+    }
+
+    #[test]
+    fn high_teleport_cost_avoids_unnecessary_teleport_and_paint_handles_completed_nodes() {
+        let items = vec![node(1, 0.0, 0.0), node(2, 500.0, 0.0)];
+        let teleports = vec![tp_node(9001, TELEPORT_WAYPOINT_LABEL_ID, 490.0, 0.0)];
+
+        // Direct walk from 0 -> 500 is 500 px; teleport cost 500 + 10 > 500 so no teleport inserted
+        let no_tp =
+            build_shortest_route_with_teleports([0.0, 0.0], &items, &teleports, 2, 500.0)
+                .expect("route");
+        assert_eq!(no_tp.teleport_count(), 0);
+
+        // With low teleport cost 10, leg (0,0)->(500,0) inserts teleport at (490,0)
+        let with_tp =
+            build_shortest_route_with_teleports([0.0, 0.0], &items, &teleports, 2, 10.0)
+                .expect("route");
+        assert!(with_tp.teleport_count() >= 1);
+
+        let ctx = eframe::egui::Context::default();
+        let pinned = HashSet::from([1]);
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                let style = RoutePaintStyle {
+                    clip_circle: None,
+                    show_node_badges: true,
+                    show_offscreen_rim_pointer: false,
+                    line_width: 2.0,
+                    active_line_width: 3.0,
+                };
+                paint_route_overlay(
+                    ui.painter(),
+                    &with_tp,
+                    &pinned,
+                    Some([0.0, 0.0]),
+                    |wx, wy| Pos2::new(wx as f32, wy as f32),
+                    &style,
+                );
+            });
+        });
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
     }
 }

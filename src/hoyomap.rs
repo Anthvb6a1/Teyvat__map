@@ -561,4 +561,110 @@ mod tests {
         assert_eq!(loaded_cache, cache);
         let _ = std::fs::remove_file(&cache_path);
     }
+
+    #[test]
+    fn extract_cookie_handles_equals_flags_and_rejects_malformed() {
+        let eq_flag = r#"curl --cookie="ltuid_v2=42; ltoken_v2=tok42""#;
+        assert_eq!(
+            extract_cookie_from_input(eq_flag).unwrap(),
+            "ltuid_v2=42; ltoken_v2=tok42"
+        );
+
+        let long_hdr = r#"curl https://example.com --header "Cookie: a=1; b=2;""#;
+        assert_eq!(extract_cookie_from_input(long_hdr).unwrap(), "a=1; b=2");
+
+        assert!(extract_cookie_from_input("   \n\r  ").is_err());
+        assert!(extract_cookie_from_input("bad key=value").is_err());
+        assert!(extract_cookie_from_input("key_only=").is_err());
+        assert!(extract_cookie_from_input("curl https://example.com -b").is_err());
+    }
+
+    #[test]
+    fn mask_cookie_summary_redacts_secrets_and_detects_auth_tokens() {
+        assert_eq!(mask_cookie_summary(""), "Cookie trống");
+        assert_eq!(mask_cookie_summary("just_text"), "Cookie trống");
+
+        let no_token = mask_cookie_summary("mi18nLang=vi-vn; DEVICEFP=12345secret");
+        assert!(no_token.contains("2 khóa"));
+        assert!(!no_token.contains("12345secret"));
+        assert!(!no_token.contains("có token"));
+
+        let with_token = mask_cookie_summary("ltuid_v2=999; ltoken_v2=SUPER_SECRET_TOKEN_XYZ");
+        assert!(with_token.contains("2 khóa"));
+        assert!(with_token.contains("có token đăng nhập"));
+        assert!(!with_token.contains("SUPER_SECRET_TOKEN_XYZ"));
+        assert!(!with_token.contains("999"));
+    }
+
+    #[test]
+    fn parse_response_covers_http_api_and_malformed_cases() {
+        assert!(matches!(
+            parse_hoyomap_marks_response(401, "", 10),
+            Err(HoyomapSyncError::AuthExpired(_))
+        ));
+        assert!(matches!(
+            parse_hoyomap_marks_response(503, "unavailable", 10),
+            Err(HoyomapSyncError::Network(_))
+        ));
+        assert!(matches!(
+            parse_hoyomap_marks_response(200, "not-json", 10),
+            Err(HoyomapSyncError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            parse_hoyomap_marks_response(200, r#"{"retcode": -10001, "message": "expired"}"#, 10),
+            Err(HoyomapSyncError::AuthExpired(_))
+        ));
+        assert!(matches!(
+            parse_hoyomap_marks_response(200, r#"{"retcode": -500, "message": "bad"}"#, 10),
+            Err(HoyomapSyncError::Api { retcode: -500, .. })
+        ));
+        assert!(matches!(
+            parse_hoyomap_marks_response(200, r#"{"retcode": 0, "data": {}}"#, 10),
+            Err(HoyomapSyncError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn merge_ignores_non_positive_point_ids_and_error_display_works() {
+        let mut pinned = HashSet::from([10]);
+        let records = vec![
+            HoyomapMarkRecord {
+                point_id: 0,
+                id: 1,
+                map_id: 2,
+                label_id: 1,
+                fresh_end_time: 0,
+            },
+            HoyomapMarkRecord {
+                point_id: -5,
+                id: 2,
+                map_id: 2,
+                label_id: 1,
+                fresh_end_time: 0,
+            },
+            HoyomapMarkRecord {
+                point_id: 25,
+                id: 3,
+                map_id: 2,
+                label_id: 1,
+                fresh_end_time: 0,
+            },
+        ];
+        assert_eq!(merge_hoyomap_marks(&mut pinned, &records), 1);
+        assert_eq!(pinned, HashSet::from([10, 25]));
+
+        assert!(!HoyomapSyncError::MissingCookie.to_string().is_empty());
+        assert!(HoyomapSyncError::Api {
+            retcode: -42,
+            message: "fail".to_string()
+        }
+        .to_string()
+        .contains("-42"));
+        assert!(HoyomapSyncError::Network("timeout".into())
+            .to_string()
+            .contains("timeout"));
+        assert!(HoyomapSyncError::InvalidResponse("bad".into())
+            .to_string()
+            .contains("bad"));
+    }
 }

@@ -857,7 +857,11 @@ fn paint_bubble_contents(
     theme::draw_diamond(painter, north, 3.0, theme::GOLD_BRIGHT);
 
     if st.is_live {
-        let dot = center_ui + Vec2::new((bubble_r - 1.0) * 0.7071, -(bubble_r - 1.0) * 0.7071);
+        let dot = center_ui
+            + Vec2::new(
+                (bubble_r - 1.0) * std::f32::consts::FRAC_1_SQRT_2,
+                -(bubble_r - 1.0) * std::f32::consts::FRAC_1_SQRT_2,
+            );
         painter.circle_filled(dot, 5.6, theme::BG_VOID);
         painter.circle_stroke(dot, 5.6, Stroke::new(1.2, theme::GOLD_PRIMARY));
         painter.circle_filled(dot, 3.3, theme::STATUS_LIVE_FG);
@@ -914,13 +918,94 @@ mod tests {
             total_initial_nodes: 2,
         });
         let shared = Arc::new(Mutex::new(view));
-        let output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let _ = paint_bubble_contents(ui.painter(), rect, 6.0, &shared);
             });
         });
-
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty(), "expected bubble painting to produce shapes");
+    }
+
+    #[test]
+    fn compute_bubble_zoom_factor_handles_zero_nan_and_clamps() {
+        assert!((compute_bubble_zoom_factor(0.0, 1.0, 40.0) - 1.0).abs() < 1e-9);
+        assert!((compute_bubble_zoom_factor(f32::NAN, f32::NAN, 40.0) - 1.0).abs() < 1e-9);
+        // Extreme positive scroll clamps to +4 notches
+        let max_scroll = compute_bubble_zoom_factor(10000.0, 1.0, 40.0);
+        assert!((max_scroll - BUBBLE_ZOOM_FACTOR_PER_NOTCH.powi(4)).abs() < 1e-6);
+        // Pinch zoom_delta clamps to [0.5, 2.0]
+        assert!((compute_bubble_zoom_factor(0.0, 10.0, 40.0) - 2.0).abs() < 1e-6);
+        assert!((compute_bubble_zoom_factor(0.0, 0.1, 40.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_tile_fallback_computes_exact_child_uv_quadrants() {
+        let ctx = egui::Context::default();
+        let mut view = SharedMapView::new(100.0, None, 4.0);
+        // Clamp bounds check in SharedMapView::new
+        assert_eq!(view.bubble_diameter, 140.0);
+
+        let tex = ctx.load_texture(
+            "parent_tile",
+            egui::ColorImage::filled([16, 16], Color32::GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+        view.tile_textures.put((1, 2, 12), tex);
+
+        // Child tiles at z=13: (2..=3, 4..=5)
+        let (_, uv_bl) = view.load_tile_fallback(2, 4, 13).expect("child (2,4)");
+        assert_eq!(uv_bl, Rect::from_min_max(Pos2::new(0.0, 0.5), Pos2::new(0.5, 1.0)));
+
+        let (_, uv_tr) = view.load_tile_fallback(3, 5, 13).expect("child (3,5)");
+        assert_eq!(uv_tr, Rect::from_min_max(Pos2::new(0.5, 0.0), Pos2::new(1.0, 0.5)));
+
+        // Below tile_min_z returns None
+        assert!(view.load_tile_fallback(0, 0, APPSAMPLE_MIN_Z).is_none());
+    }
+
+    #[test]
+    fn paint_bubble_contents_renders_live_underground_and_markers() {
+        let ctx = egui::Context::default();
+        let mut view = SharedMapView::new(240.0, Some([50.0, 60.0]), 6.0);
+        view.is_live = true;
+        view.show_underground = true;
+        view.underground_depth = 1;
+        view.player_pos = Some([0.0, 0.0]);
+        view.player_footprint_r = 25.0;
+        view.markers = Arc::new(vec![
+            Marker {
+                id: 1,
+                label_id: 29,
+                x: 10.0,
+                y: 12.0,
+                area_id: 1,
+                underground: true,
+                floor_id_num: Some(100),
+                elevation: None,
+            },
+            Marker {
+                id: 2,
+                label_id: 29,
+                x: 5000.0,
+                y: 5000.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+        ]);
+        view.marker_index = Some(Arc::new(MarkerIndex::new(&view.markers, 512.0)));
+        let shared = Arc::new(Mutex::new(view));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let had_missing = paint_bubble_contents(ui.painter(), rect, 6.0, &shared);
+                assert!(had_missing);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
     }
 }

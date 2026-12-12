@@ -31,18 +31,19 @@ use crate::route::{
     build_shortest_route_with_teleports, collect_route_candidates, collect_route_teleports,
     count_route_teleports, count_visible_unpinned_by_label, paint_route_overlay, ActiveRoute,
     RoutePaintStyle, MAX_ROUTE_NODE_COUNT, MAX_TELEPORT_COST, MIN_ROUTE_NODE_COUNT,
-    TELEPORT_ARRIVAL_RADIUS,
+    STATUE_OF_SEVEN_LABEL_ID, TELEPORT_ARRIVAL_RADIUS, TELEPORT_WAYPOINT_LABEL_ID,
 };
 use crate::theme;
 use crate::tray::{spawn_tray_icon, TrayEvent, TrayHandle};
+use crate::ui_assets::UiAssets;
 use crate::ui_overlay::{
     draw_genshin_tooltip, draw_map_overlays, draw_marker_detail_popup, draw_point_image_lightbox,
     paint_genshin_anchor, LightboxAction, MapOverlayState, MarkerDetailState, MarkerPopupAction,
     MarkerTooltipInfo, OverlayAction,
 };
 use crate::ui_sidebar::{
-    draw_genshin_sidebar, LocatorBadgeState, SidebarAction, SidebarAreaItem, SidebarFilterGroup,
-    SidebarFilterItem, SidebarRouteSummary, SidebarState, SidebarTab,
+    draw_genshin_sidebar_overlay, LocatorBadgeState, SidebarAction, SidebarAreaItem,
+    SidebarFilterGroup, SidebarFilterItem, SidebarRouteSummary, SidebarState, SidebarTab,
 };
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{
@@ -485,6 +486,14 @@ pub struct TeyvatMapApp {
     active_route: Option<ActiveRoute>,
     route_notice: Option<String>,
     regions_expanded: bool,
+    region_dropdown_open: bool,
+    active_category_key: Option<String>,
+    scroll_to_category: Option<String>,
+    active_pins_bar_collapsed: bool,
+    altitude_menu_open: bool,
+    more_menu_open: bool,
+    settings_modal_open: bool,
+    hoyomap_modal_open: bool,
     show_debug_hud: bool,
     overlay_pointer_hit: bool,
 
@@ -495,6 +504,7 @@ pub struct TeyvatMapApp {
 
     // Assets & textures
     assets: AssetWorkerPool,
+    ui_assets: UiAssets,
     pin_rgba: RgbaImage,
     underground_rgba: Option<RgbaImage>,
     icon_rgba_cache: HashMap<i64, RgbaImage>,
@@ -618,6 +628,7 @@ impl TeyvatMapApp {
             "Chưa gắn Cookie HoYoLAB".to_string()
         };
         let assets = AssetWorkerPool::start(cc.egui_ctx.clone(), 3);
+        let ui_assets = UiAssets::load(&cc.egui_ctx, &base);
 
         // Spawn startup background tasks
         {
@@ -714,6 +725,14 @@ impl TeyvatMapApp {
             active_route: None,
             route_notice: None,
             regions_expanded: true,
+            region_dropdown_open: false,
+            active_category_key: None,
+            scroll_to_category: None,
+            active_pins_bar_collapsed: false,
+            altitude_menu_open: false,
+            more_menu_open: false,
+            settings_modal_open: false,
+            hoyomap_modal_open: false,
             show_debug_hud: settings.show_debug_hud,
             overlay_pointer_hit: false,
             settings,
@@ -754,6 +773,7 @@ impl TeyvatMapApp {
             anchors_leaf_boxes: Vec::new(),
             locator_underground_data: None,
             assets,
+            ui_assets,
             pin_rgba,
             underground_rgba: None,
             icon_rgba_cache: HashMap::new(),
@@ -2333,10 +2353,11 @@ impl TeyvatMapApp {
         Some(tex)
     }
 
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
-        if !self.sidebar_open {
-            return;
-        }
+    fn draw_sidebar_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas_rect: Rect,
+    ) -> (bool, Option<Rect>) {
         let ctx = &ui.ctx().clone();
         let is_live = self.live_tracker.is_some();
         let locator_ready = self.locator.is_some() && self.locator_state == LocatorState::Ready;
@@ -2432,8 +2453,15 @@ impl TeyvatMapApp {
             }
         });
 
-        let actions = {
+        let sidebar_out = {
             let mut state = SidebarState {
+                canvas_rect,
+                sidebar_open: self.sidebar_open,
+                region_dropdown_open: &mut self.region_dropdown_open,
+                active_category_key: &mut self.active_category_key,
+                scroll_to_category: &mut self.scroll_to_category,
+                active_pins_bar_collapsed: &mut self.active_pins_bar_collapsed,
+                ui_assets: &self.ui_assets,
                 active_tab: &mut self.sidebar_tab,
                 filter_search: &mut self.filter_search,
                 route_search: &mut self.route_search,
@@ -2479,13 +2507,18 @@ impl TeyvatMapApp {
                 route_notice: self.route_notice.as_deref(),
                 sidebar_icon_textures: &self.sidebar_icon_textures,
             };
-            draw_genshin_sidebar(ui, &mut state)
+            draw_genshin_sidebar_overlay(ui, &mut state)
         };
 
-        for action in actions {
+        for action in sidebar_out.actions {
             match action {
+                SidebarAction::OpenSidebar => {
+                    self.sidebar_open = true;
+                    self.save_current_settings(ctx);
+                }
                 SidebarAction::CollapseSidebar => {
                     self.sidebar_open = false;
+                    self.region_dropdown_open = false;
                     self.save_current_settings(ctx);
                 }
                 SidebarAction::ToggleLive => {
@@ -2679,6 +2712,7 @@ impl TeyvatMapApp {
                 }
             }
         }
+        (sidebar_out.pointer_over_sidebar, sidebar_out.panel_rect)
     }
 
     fn draw_map_canvas(&mut self, ui: &mut egui::Ui) {
@@ -2817,6 +2851,16 @@ impl TeyvatMapApp {
                     if esc_pressed {
                         if self.lightbox_open {
                             self.lightbox_open = false;
+                        } else if self.settings_modal_open {
+                            self.settings_modal_open = false;
+                        } else if self.hoyomap_modal_open {
+                            self.hoyomap_modal_open = false;
+                        } else if self.more_menu_open {
+                            self.more_menu_open = false;
+                        } else if self.altitude_menu_open {
+                            self.altitude_menu_open = false;
+                        } else if self.region_dropdown_open {
+                            self.region_dropdown_open = false;
                         } else if self.selected_marker_id.is_some() {
                             self.clear_selected_marker();
                         } else {
@@ -3252,7 +3296,13 @@ impl TeyvatMapApp {
                     );
                 }
 
-                // Floating Genshin HUD overlays
+                // Floating HoYoLAB sidebar + HUD overlays
+                let (pointer_over_sidebar, sidebar_panel_rect) = self.draw_sidebar_overlay(ui, rect);
+                let waypoints_quick_on = self
+                    .visible_label_ids
+                    .contains(&TELEPORT_WAYPOINT_LABEL_ID)
+                    && self.visible_label_ids.contains(&STATUE_OF_SEVEN_LABEL_ID);
+
                 let overlay_out = {
                     let is_live = self.live_tracker.is_some();
                     let locator_ready =
@@ -3260,6 +3310,8 @@ impl TeyvatMapApp {
                     let mut overlay_state = MapOverlayState {
                         canvas_rect: rect,
                         sidebar_open: self.sidebar_open,
+                        sidebar_right_x: sidebar_panel_rect.map(|r| r.right()),
+                        ui_assets: &self.ui_assets,
                         zoom: self.zoom,
                         min_zoom: self.min_zoom_ui,
                         max_zoom: self.max_zoom_ui,
@@ -3280,6 +3332,21 @@ impl TeyvatMapApp {
                         show_anchors: self.show_anchors,
                         show_pinned_markers: self.show_pinned_markers,
                         pinned_markers_count: self.pinned_marker_ids.len(),
+                        waypoints_quick_on,
+                        route_drawer_open: self.sidebar_open && self.sidebar_tab == SidebarTab::Route,
+                        locator_drawer_open: self.sidebar_open
+                            && self.sidebar_tab == SidebarTab::Locator,
+                        has_active_route: self.active_route.is_some(),
+                        auto_bubble_enabled: self.auto_bubble_enabled,
+                        hoyomap_has_cookie: !self.hoyolab_cookie.trim().is_empty(),
+                        hoyomap_sync_busy: self.hoyomap_sync_busy,
+                        hoyomap_status_text: &self.hoyomap_status_text,
+                        hoyomap_error_text: self.hoyomap_error_text.as_deref(),
+                        hoyomap_cookie_input: &mut self.hoyomap_cookie_input,
+                        altitude_menu_open: &mut self.altitude_menu_open,
+                        more_menu_open: &mut self.more_menu_open,
+                        settings_modal_open: &mut self.settings_modal_open,
+                        hoyomap_modal_open: &mut self.hoyomap_modal_open,
                         is_live,
                         locator_ready,
                         player_pos,
@@ -3288,9 +3355,10 @@ impl TeyvatMapApp {
                     };
                     draw_map_overlays(ui, &mut overlay_state)
                 };
-                self.overlay_pointer_hit = overlay_out.pointer_over_overlay;
+                self.overlay_pointer_hit =
+                    pointer_over_sidebar || overlay_out.pointer_over_overlay;
 
-                if overlay_out.pointer_over_overlay || block_canvas_pointer {
+                if self.overlay_pointer_hit || block_canvas_pointer {
                     self.hovered_marker_idx = None;
                 } else if let Some(idx) = self.hovered_marker_idx {
                     let m = &self.markers[idx];
@@ -3489,6 +3557,79 @@ impl TeyvatMapApp {
                             }
                             self.save_current_settings(ctx);
                         }
+                        OverlayAction::SetSurfaceMode => {
+                            self.show_underground = false;
+                            self.sidebar_stats.route_dirty = true;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.show_underground = false;
+                                st.underground_textures.clear();
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::SetUndergroundMode(depth) => {
+                            self.show_underground = true;
+                            self.underground_depth = depth;
+                            self.sidebar_stats.route_dirty = true;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.show_underground = true;
+                                st.underground_depth = depth;
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ToggleWaypointsQuick => {
+                            let both_on = self
+                                .visible_label_ids
+                                .contains(&TELEPORT_WAYPOINT_LABEL_ID)
+                                && self.visible_label_ids.contains(&STATUE_OF_SEVEN_LABEL_ID);
+                            if both_on {
+                                self.visible_label_ids.remove(&TELEPORT_WAYPOINT_LABEL_ID);
+                                self.visible_label_ids.remove(&STATUE_OF_SEVEN_LABEL_ID);
+                            } else {
+                                self.visible_label_ids.insert(TELEPORT_WAYPOINT_LABEL_ID);
+                                self.visible_label_ids.insert(STATUE_OF_SEVEN_LABEL_ID);
+                                self.show_markers = true;
+                            }
+                            self.sidebar_stats.dirty = true;
+                            self.sidebar_stats.route_dirty = true;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.visible_label_ids = self.visible_label_ids.clone();
+                                st.show_markers = self.show_markers;
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ToggleRouteDrawer => {
+                            if self.sidebar_open && self.sidebar_tab == SidebarTab::Route {
+                                self.sidebar_tab = SidebarTab::Markers;
+                            } else {
+                                self.sidebar_open = true;
+                                self.sidebar_tab = SidebarTab::Route;
+                                self.region_dropdown_open = false;
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ToggleLocatorDrawer => {
+                            if self.sidebar_open && self.sidebar_tab == SidebarTab::Locator {
+                                self.sidebar_tab = SidebarTab::Markers;
+                            } else {
+                                self.sidebar_open = true;
+                                self.sidebar_tab = SidebarTab::Locator;
+                                self.region_dropdown_open = false;
+                            }
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::ToggleAutoBubble => {
+                            self.auto_bubble_enabled = !self.auto_bubble_enabled;
+                            self.save_current_settings(ctx);
+                        }
+                        OverlayAction::SyncHoyomap => {
+                            self.start_hoyomap_sync(ctx);
+                        }
+                        OverlayAction::SaveHoyomapCookieAndSync => {
+                            self.save_hoyomap_cookie_and_sync(ctx);
+                        }
+                        OverlayAction::ClearHoyomapCookie => {
+                            self.clear_hoyomap_cookie();
+                        }
                         OverlayAction::ToggleAnchors => {
                             self.show_anchors = !self.show_anchors;
                             self.save_current_settings(ctx);
@@ -3590,7 +3731,6 @@ impl eframe::App for TeyvatMapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let bubble_active = self.shared.lock().map(|g| g.bubble_active).unwrap_or(false);
         if !bubble_active {
-            self.draw_sidebar(ui);
             self.draw_map_canvas(ui);
         }
     }
@@ -4194,7 +4334,7 @@ mod tests {
                 events: vec![egui::Event::PointerMoved(pos)],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let max_rect = ui.max_rect();
                     ui.allocate_rect(max_rect, Sense::click_and_drag());
@@ -4206,6 +4346,7 @@ mod tests {
                         ui.allocate_exact_size(Vec2::new(80.0, 80.0), Sense::click());
                     });
             });
+            out.textures_delta.clear();
         };
 
         // Run two frames so egui's layer memory records both Background and Foreground rects.
@@ -4215,5 +4356,52 @@ mod tests {
 
         render_scene(Pos2::new(300.0, 300.0));
         assert!(!is_pointer_on_foreground(&ctx));
+    }
+
+    #[test]
+    fn hsl_to_rgb_produces_expected_primaries_and_grays() {
+        assert_eq!(hsl_to_rgb(0.0, 1.0, 0.5), [255, 0, 0]);
+        assert_eq!(hsl_to_rgb(120.0, 1.0, 0.5), [0, 255, 0]);
+        assert_eq!(hsl_to_rgb(240.0, 1.0, 0.5), [0, 0, 255]);
+        assert_eq!(hsl_to_rgb(180.0, 0.0, 0.5), [128, 128, 128]);
+    }
+
+    #[test]
+    fn icon_downscale_fallback_dot_and_compose_marker_work() {
+        let small_ci = ColorImage::filled([16, 16], Color32::RED);
+        let (kept_ci, kept_rgba) = downscale_icon_ci(&small_ci, 64);
+        assert_eq!(kept_ci.resolution(), [16, 16]);
+        assert_eq!(kept_rgba.dimensions(), (16, 16));
+
+        let big_ci = ColorImage::filled([256, 128], Color32::GREEN);
+        let (shrunk_ci, shrunk_rgba) = downscale_icon_ci(&big_ci, 64);
+        assert_eq!(shrunk_ci.resolution(), [64, 32]);
+        assert_eq!(shrunk_rgba.dimensions(), (64, 32));
+
+        let dot = make_fallback_dot(29, 4);
+        assert_eq!(dot.dimensions(), (6, 6));
+
+        let pin = RgbaImage::from_pixel(32, 32, Rgba([20, 30, 40, 255]));
+        let icon = RgbaImage::from_pixel(16, 16, Rgba([255, 255, 0, 255]));
+        let surf = compose_marker_rgba(&pin, Some(&icon), 1, 8, false);
+        assert_eq!(surf.resolution(), [12, 12]);
+        let ug = compose_marker_rgba(&pin, None, 2, 24, true);
+        assert_eq!(ug.resolution(), [24, 24]);
+    }
+
+    #[test]
+    fn wheel_zoom_step_clamps_extremes_and_ignores_nan() {
+        assert_eq!(
+            compute_wheel_zoom_step(f32::NAN, 1.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH),
+            0.0
+        );
+        assert_eq!(
+            compute_wheel_zoom_step(10000.0, 1.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH),
+            1.5
+        );
+        assert_eq!(
+            compute_wheel_zoom_step(-10000.0, 1.0, 40.0, WHEEL_ZOOM_STEP_PER_NOTCH),
+            -1.5
+        );
     }
 }

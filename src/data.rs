@@ -1545,4 +1545,166 @@ mod tests {
         assert!(marker_matches_underground_filter(&b1, true, 0, &ug.floor_depth_by_id));
         assert!(marker_matches_underground_filter(&b2, true, 0, &ug.floor_depth_by_id));
     }
+
+    #[test]
+    fn map_meta_and_area_helpers_work_across_all_nations() {
+        let meta = MapMeta::default();
+        assert!(meta.tile_base().contains(&meta.version));
+        assert_eq!(area_name(1), "Mondstadt");
+        assert_eq!(area_name(2), "Liyue");
+        assert_eq!(area_name(3), "Inazuma");
+        assert_eq!(area_name(4), "Sumeru");
+        assert_eq!(area_name(8), "Fontaine");
+        assert_eq!(area_name(11), "Natlan");
+        assert_eq!(area_name(13), "Nod-Krai");
+        assert_eq!(area_name(16), "Snezhnaya");
+        assert_eq!(area_name(0), "Khác");
+        assert_eq!(area_name(999), "Vùng #999");
+
+        assert!(area_sort_key(1) < area_sort_key(16));
+        assert!(area_sort_key(16) < area_sort_key(-1));
+        assert!(area_sort_key(-1) < area_sort_key(0));
+    }
+
+    #[test]
+    fn marker_index_queries_boundaries_negative_coords_and_clears_out() {
+        let markers = vec![
+            Marker {
+                id: 1,
+                label_id: 10,
+                x: -600.0,
+                y: -100.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+            Marker {
+                id: 2,
+                label_id: 10,
+                x: 512.0,
+                y: 512.0,
+                area_id: 1,
+                underground: false,
+                floor_id_num: None,
+                elevation: None,
+            },
+        ];
+        let idx = MarkerIndex::new(&markers, 512.0);
+        let mut out = vec![999];
+        idx.query(-700.0, -200.0, -500.0, 0.0, &mut out);
+        assert_eq!(out, vec![0]);
+
+        idx.query(512.0, 512.0, 512.0, 512.0, &mut out);
+        assert_eq!(out, vec![1]);
+
+        idx.query(5000.0, 5000.0, 6000.0, 6000.0, &mut out);
+        assert!(out.is_empty());
+
+        let empty_idx = MarkerIndex::new(&[], 512.0);
+        empty_idx.query(-1000.0, -1000.0, 1000.0, 1000.0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn load_spot_kinds_parses_bom_wrapped_direct_and_icons() {
+        let base = std::env::temp_dir().join(format!("teyvat_spot_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let icons_dir = base.join("icons_data").join("icons");
+        std::fs::create_dir_all(&icons_dir).unwrap();
+        std::fs::write(icons_dir.join("icon_a.png"), b"fake_png").unwrap();
+
+        let wrapped_json = r#"{
+            "data": {
+                "label_list": [
+                    {"id": 10, "name": "Hạt giống", "icon": "https://cdn.example.com/icon_a.png?v=1", "parent_id": 4},
+                    {"id": 11, "name": "Bỏ qua không icon", "icon": ""},
+                    {"id": 12, "name": "Icon URL", "icon_url": "https://cdn.example.com/icon_b.webp"}
+                ],
+                "point_list": [
+                    {"id": 101, "label_id": 10, "x_pos": 100.5, "y_pos": -20.5, "area_id": 1, "display_state": 1, "point_group": {"floor_id": "332"}, "ext_attrs_map": {"6": 67}},
+                    {"id": 102, "label_id": 12, "x_pos": 200.0, "y_pos": 300.0, "area_id": 2, "display_state": 1, "Underground": "true"},
+                    {"id": 103, "label_id": 10, "x_pos": 50.0, "y_pos": 60.0, "display_state": 0},
+                    {"id": 104, "label_id": 10, "y_pos": 60.0}
+                ]
+            }
+        }"#;
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(wrapped_json.as_bytes());
+        std::fs::write(base.join("spot_kinds.json"), &with_bom).unwrap();
+
+        let (markers, labels) = load_spot_kinds(&base).unwrap();
+        assert_eq!(labels.len(), 2);
+        assert!(labels[&10].local_file.is_some());
+        assert!(labels[&12].local_file.is_none());
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].id, 101);
+        assert!(markers[0].underground);
+        assert_eq!(markers[0].floor_id_num, Some(332));
+        assert_eq!(markers[0].elevation, Some(67));
+        assert!(markers[1].underground);
+        assert_eq!(markers[1].floor_id_num, None);
+
+        // Direct format + invalid JSON error
+        let direct_json = r#"{"label_list": [], "point_list": [{"id": 1, "label_id": 1, "x_pos": 1.0, "y_pos": 2.0}]}"#;
+        std::fs::write(base.join("spot_kinds.json"), direct_json).unwrap();
+        let (dm, dl) = load_spot_kinds(&base).unwrap();
+        assert_eq!(dm.len(), 1);
+        assert!(dl.is_empty());
+
+        std::fs::write(base.join("spot_kinds.json"), b"{bad").unwrap();
+        assert!(load_spot_kinds(&base).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_image_helpers_and_cache_paths_handle_valid_and_invalid() {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_rgba_bytes(&png_bytes).expect("valid png");
+        assert_eq!(decoded.resolution(), [4, 4]);
+        let pt_decoded = decode_point_image_bytes(&png_bytes).expect("valid point png");
+        assert_eq!(pt_decoded.resolution(), [4, 4]);
+
+        assert!(decode_rgba_bytes(b"corrupt").is_none());
+        assert!(decode_point_image_bytes(b"").is_none());
+
+        assert!(point_image_cache_path("").is_none());
+        let p = point_image_cache_path("https://cdn.example.com/a/b/img 1.png?token=xyz").unwrap();
+        assert_eq!(p.file_name().unwrap().to_str().unwrap(), "img_1.png");
+
+        assert_eq!(
+            underground_overlay_cache_path(78, "https://a.com/x.png"),
+            underground_overlay_cache_path(78, "https://a.com/x.png")
+        );
+        assert_ne!(
+            underground_overlay_cache_path(78, "https://a.com/x.png"),
+            underground_overlay_cache_path(78, "https://a.com/y.png")
+        );
+        assert!(tile_cache_path(16, 16, 12)
+            .to_string_lossy()
+            .ends_with("tile-16_16.jpg"));
+    }
+
+    #[test]
+    fn parse_underground_data_skips_invalid_overlays_and_bounds() {
+        let list = vec![serde_json::json!({
+            "id": 10,
+            "floors": [
+                {"floor_name": "Missing id"},
+                {"id": 1, "floor_name": "No overlay"},
+                {"id": 2, "floor_name": "Empty url", "overlay": {"url": "  ", "l_x": 0.0, "l_y": 0.0, "r_x": 10.0, "r_y": 10.0}},
+                {"id": 3, "floor_name": "Inverted", "overlay": {"url": "https://x.png", "l_x": 10.0, "l_y": 0.0, "r_x": 5.0, "r_y": 10.0}},
+                {"id": 4, "floor_name": "Valid", "overlay": {"url": "https://ok.png", "l_x": 0.0, "l_y": 0.0, "r_x": 100.0, "r_y": 100.0}}
+            ]
+        })];
+        let ug = parse_underground_data(&list);
+        assert_eq!(ug.floors.len(), 1);
+        assert_eq!(ug.floors[0].floor_id, 4);
+        assert_eq!(ug.max_depth, 5);
+    }
 }

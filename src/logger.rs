@@ -333,4 +333,55 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn log_level_labels_and_backup_path_are_consistent() {
+        assert_eq!(LogLevel::Info.as_str(), "INFO");
+        assert_eq!(LogLevel::Warn.as_str(), "WARN");
+        assert_eq!(LogLevel::Error.as_str(), "ERROR");
+        assert_eq!(LogLevel::Fatal.as_str(), "FATAL");
+        assert_eq!(
+            backup_log_path(Path::new("logs/teyvat_map.log")),
+            PathBuf::from("logs/teyvat_map.log.1")
+        );
+    }
+
+    #[test]
+    fn logger_strips_carriage_returns_and_creates_nested_dirs() {
+        let tmp_dir = std::env::temp_dir().join(format!("teyvat_logger_cr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let path = tmp_dir.join("nested").join("deep").join("app.log");
+
+        let mut inner = LoggerInner::new(path.clone(), 4096);
+        inner.write_line(LogLevel::Info, "cli", "line1\r\nline2");
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!content.contains('\r'));
+        assert!(content.contains("[INFO] [cli] line1\nline2"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn logger_throttle_separates_keys_and_evicts_old_entries() {
+        let tmp_dir = std::env::temp_dir().join(format!("teyvat_logger_keys_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("keys.log");
+
+        let mut inner = LoggerInner::new(path.clone(), 1024 * 1024);
+        for i in 0..(MAX_THROTTLE_KEYS + 10) {
+            inner.write_throttled(
+                LogLevel::Warn,
+                "net",
+                &format!("k_{i}"),
+                Duration::from_secs(60),
+                "msg",
+            );
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), MAX_THROTTLE_KEYS + 10);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

@@ -531,4 +531,106 @@ mod tests {
             (-1384.0, 2359.0, 342.0, 3285.0)
         );
     }
+
+    #[test]
+    fn region_offset_boundaries_are_inclusive_and_exact() {
+        // Inazuma box edges: x in [-1200, 5500], y in [3600, 10500]
+        let edge_in = hoyolab_xy_to_display_xy([-1200.0, 3600.0]);
+        assert!((edge_in[0] - (-1200.0 + APPSAMPLE_INAZUMA_OFFSET_X)).abs() < 1e-6);
+        let edge_out = hoyolab_xy_to_display_xy([-1200.1, 3600.0]);
+        assert_eq!(edge_out, [-1200.1, 3600.0]);
+
+        // Easybreeze box edges: x in [-17500, -13200], y in [-500, 3500]
+        let eb_in = hoyolab_xy_to_display_xy([-13200.0, 3500.0]);
+        assert!((eb_in[0] - (-13200.0 + APPSAMPLE_EASYBREEZE_OFFSET_X)).abs() < 1e-6);
+        let eb_out = hoyolab_xy_to_display_xy([-13199.9, 3500.0]);
+        assert_eq!(eb_out, [-13199.9, 3500.0]);
+    }
+
+    #[test]
+    fn settings_normalized_clamps_all_fields_and_sanitizes_nan() {
+        let s = UserSettings {
+            scan_hz: f32::NAN,
+            bubble_size: f32::INFINITY,
+            underground_depth: 99,
+            route_node_count: 0,
+            route_teleport_cost: f64::NAN,
+            ..Default::default()
+        }
+        .normalized();
+        assert!((s.scan_hz - DEFAULT_SCAN_HZ).abs() < 1e-6);
+        assert!((s.bubble_size - DEFAULT_BUBBLE_SIZE).abs() < 1e-6);
+        assert_eq!(s.underground_depth, 1);
+        assert_eq!(s.route_node_count, MIN_ROUTE_NODE_COUNT);
+        assert!((s.route_teleport_cost - DEFAULT_TELEPORT_COST).abs() < 1e-6);
+
+        let clamped = UserSettings {
+            scan_hz: -10.0,
+            bubble_size: 999.0,
+            underground_depth: 6,
+            route_node_count: 9999,
+            route_teleport_cost: 9999.0,
+            ..Default::default()
+        }
+        .normalized();
+        assert!((clamped.scan_hz - MIN_SCAN_HZ).abs() < 1e-6);
+        assert!((clamped.bubble_size - 360.0).abs() < 1e-6);
+        assert_eq!(clamped.underground_depth, 6);
+        assert_eq!(clamped.route_node_count, MAX_ROUTE_NODE_COUNT);
+        assert!((clamped.route_teleport_cost - MAX_TELEPORT_COST).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_user_settings_handles_missing_and_corrupt_files() {
+        let base = std::env::temp_dir().join(format!("teyvat_cfg_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let missing = base.join("does_not_exist.json");
+        let def = load_user_settings_from(&missing);
+        assert!((def.scan_hz - DEFAULT_SCAN_HZ).abs() < 1e-6);
+        assert!(def.show_markers);
+
+        let corrupt = base.join("corrupt.json");
+        std::fs::write(&corrupt, b"{not valid json!!!").unwrap();
+        let fallback = load_user_settings_from(&corrupt);
+        assert!((fallback.scan_hz - DEFAULT_SCAN_HZ).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn has_valid_index_and_resolve_index_dir_prioritize_explicit() {
+        let base = std::env::temp_dir().join(format!("teyvat_idx_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let explicit = base.join("explicit_idx");
+        let app_base = base.join("app_base");
+        let app_idx = app_base.join("locator_index");
+        std::fs::create_dir_all(&explicit).unwrap();
+        std::fs::create_dir_all(&app_idx).unwrap();
+
+        assert!(!has_valid_index(&explicit));
+        std::fs::write(explicit.join("index_meta.npz"), b"x").unwrap();
+        std::fs::write(explicit.join("map_z1_gray.npy"), b"y").unwrap();
+        assert!(!has_valid_index(&explicit));
+        std::fs::write(explicit.join("flann_rs.index"), b"z").unwrap();
+        assert!(has_valid_index(&explicit));
+
+        std::fs::write(app_idx.join("index_meta.npz"), b"x").unwrap();
+        std::fs::write(app_idx.join("map_z1_gray.npy"), b"y").unwrap();
+        std::fs::write(app_idx.join("flann.index"), b"z").unwrap();
+        assert!(has_valid_index(&app_idx));
+
+        assert_eq!(
+            resolve_index_dir(Some(&explicit), Some(&app_base)),
+            Some(explicit.clone())
+        );
+        let invalid = base.join("missing");
+        assert_eq!(
+            resolve_index_dir(Some(&invalid), Some(&app_base)),
+            Some(app_idx)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

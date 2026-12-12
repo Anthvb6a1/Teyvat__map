@@ -10,25 +10,28 @@ use std::sync::Arc;
 // ---------------------------------------------------------------------------
 // Genshin Impact / HoYoLAB Color Tokens
 // ---------------------------------------------------------------------------
-pub const BG_VOID: Color32 = Color32::from_rgb(22, 24, 34); // #161822
-pub const BG_PANEL: Color32 = Color32::from_rgb(28, 31, 43); // #1C1F2B
-pub const BG_PANEL_HUD: Color32 = Color32::from_rgba_unmultiplied_const(28, 31, 43, 238);
-pub const BG_SURFACE: Color32 = Color32::from_rgb(37, 41, 56); // #252938
-pub const BG_SURFACE_HOVER: Color32 = Color32::from_rgb(47, 52, 71); // #2F3447
-pub const BG_SURFACE_ACTIVE: Color32 = Color32::from_rgb(57, 53, 42); // #39352A
+pub const BG_VOID: Color32 = Color32::from_rgb(26, 31, 41); // #1A1F29
+pub const BG_RAIL: Color32 = Color32::from_rgb(44, 50, 61); // #2C323D
+pub const BG_PANEL: Color32 = Color32::from_rgb(50, 56, 70); // #323846
+pub const BG_PANEL_HUD: Color32 = Color32::from_rgba_unmultiplied_const(44, 50, 61, 240);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(59, 66, 82); // #3B4252
+pub const BG_SURFACE_HOVER: Color32 = Color32::from_rgb(74, 83, 102); // #4A5366
+pub const BG_SURFACE_ACTIVE: Color32 = Color32::from_rgb(75, 69, 57); // #4B4539
+pub const BG_TILE_DARK: Color32 = Color32::from_rgb(38, 43, 54); // #262B36
 
-pub const PARCHMENT_BG: Color32 = Color32::from_rgb(236, 229, 216); // #ECE5D8
-pub const PARCHMENT_HOVER: Color32 = Color32::from_rgb(245, 240, 228);
-pub const PARCHMENT_TEXT: Color32 = Color32::from_rgb(59, 66, 85); // #3B4255
+pub const PARCHMENT_BG: Color32 = Color32::from_rgb(218, 198, 156); // #DAC69C
+pub const PARCHMENT_HOVER: Color32 = Color32::from_rgb(231, 216, 179); // #E7D8B3
+pub const PARCHMENT_CREAM: Color32 = Color32::from_rgb(244, 239, 232); // #F4EFE8
+pub const PARCHMENT_TEXT: Color32 = Color32::from_rgb(59, 66, 82); // #3B4252
 
 pub const GOLD_PRIMARY: Color32 = Color32::from_rgb(211, 188, 142); // #D3BC8E
-pub const GOLD_BRIGHT: Color32 = Color32::from_rgb(242, 220, 155); // #F2DC9B
-pub const GOLD_MUTED: Color32 = Color32::from_rgb(143, 126, 91); // #8F7E5B
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(56, 60, 77); // #383C4D
+pub const GOLD_BRIGHT: Color32 = Color32::from_rgb(231, 216, 179); // #E7D8B3
+pub const GOLD_MUTED: Color32 = Color32::from_rgb(153, 119, 84); // #997754
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(74, 83, 102); // #4A5366
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 229, 216); // #ECE5D8
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(183, 177, 163); // #B7B1A3
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(133, 130, 122); // #85827A
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 239, 232); // #F4EFE8
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(198, 203, 214); // #C6CBD6
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(155, 162, 176); // #9BA2B0
 
 pub const STATUS_LIVE_BG: Color32 = Color32::from_rgb(28, 61, 46);
 pub const STATUS_LIVE_FG: Color32 = Color32::from_rgb(124, 232, 168);
@@ -74,8 +77,8 @@ pub fn setup_genshin_fonts(ctx: &egui::Context) {
 
     let ui_candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
     ];
     let has_ui = if let Some(bytes) = load_first_font(&ui_candidates) {
         fonts
@@ -93,9 +96,9 @@ pub fn setup_genshin_fonts(ctx: &egui::Context) {
     };
 
     let serif_candidates = [
+        r"C:\Windows\Fonts\seguisb.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\georgia.ttf",
-        r"C:\Windows\Fonts\cambria.ttc",
-        r"C:\Windows\Fonts\times.ttf",
     ];
     let has_serif = if let Some(bytes) = load_first_font(&serif_candidates) {
         fonts
@@ -374,6 +377,223 @@ pub fn genshin_pill_button(
     response
 }
 
+pub fn draw_hoyolab_toggle_switch(
+    ui: &mut egui::Ui,
+    on: bool,
+    enabled: bool,
+    size: Vec2,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let track_radius = CornerRadius::same((size.y * 0.5).round() as u8);
+    let (mut track_fill, mut track_stroke) = if on {
+        (
+            if hovered { PARCHMENT_HOVER } else { PARCHMENT_BG },
+            GOLD_BRIGHT,
+        )
+    } else {
+        (
+            if hovered { BG_SURFACE_HOVER } else { BG_SURFACE },
+            Color32::from_rgb(142, 149, 164),
+        )
+    };
+    if !enabled {
+        track_fill = track_fill.gamma_multiply(0.55);
+        track_stroke = track_stroke.gamma_multiply(0.55);
+    }
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        track_radius,
+        track_fill,
+        Stroke::new(1.2, track_stroke),
+        StrokeKind::Inside,
+    );
+
+    let pad = (size.y * 0.12).max(2.5);
+    let knob_r = (size.y * 0.5 - pad).max(4.0);
+    let knob_cx = if on {
+        rect.right() - pad - knob_r
+    } else {
+        rect.left() + pad + knob_r
+    };
+    let knob_center = Pos2::new(knob_cx, rect.center().y);
+    let knob_fill = if on {
+        PARCHMENT_CREAM
+    } else {
+        Color32::from_rgb(236, 229, 216)
+    };
+    painter.circle_filled(knob_center, knob_r, knob_fill);
+    painter.circle_stroke(
+        knob_center,
+        knob_r,
+        Stroke::new(1.0, if on { GOLD_PRIMARY } else { BG_RAIL }),
+    );
+
+    let icon_size = (knob_r * 0.95).max(6.0);
+    if on {
+        draw_vector_icon(painter, knob_center, icon_size, VectorIcon::Check, GOLD_MUTED);
+    } else {
+        draw_vector_icon(
+            painter,
+            knob_center,
+            icon_size * 0.88,
+            VectorIcon::Close,
+            BG_RAIL,
+        );
+    }
+
+    response
+}
+
+pub fn draw_hoyolab_primary_cta(
+    ui: &mut egui::Ui,
+    label: &str,
+    left_icon: Option<VectorIcon>,
+    right_star: bool,
+    size: Vec2,
+    enabled: bool,
+    texture: Option<&egui::TextureHandle>,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let mut fill = if pressed {
+        GOLD_PRIMARY
+    } else if hovered {
+        PARCHMENT_HOVER
+    } else {
+        PARCHMENT_BG
+    };
+    let mut border = if hovered { GOLD_BRIGHT } else { GOLD_PRIMARY };
+    let mut text_color = PARCHMENT_TEXT;
+    if !enabled {
+        fill = fill.gamma_multiply(0.5);
+        border = border.gamma_multiply(0.5);
+        text_color = text_color.gamma_multiply(0.6);
+    }
+
+    let radius = CornerRadius::same((size.y * 0.5).round() as u8);
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius,
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+
+    if let Some(tex) = texture {
+        let img_painter = painter.with_clip_rect(rect);
+        img_painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+        );
+    }
+
+    if let Some(icon) = left_icon {
+        let badge_r = (size.y * 0.34).max(9.0);
+        let badge_center = Pos2::new(rect.left() + size.y * 0.52, rect.center().y);
+        painter.circle_filled(badge_center, badge_r, BG_RAIL);
+        draw_vector_icon(
+            painter,
+            badge_center,
+            badge_r * 1.15,
+            icon,
+            if enabled { GOLD_BRIGHT } else { TEXT_MUTED },
+        );
+    }
+
+    if right_star {
+        let star_center = Pos2::new(rect.right() - size.y * 0.42, rect.center().y);
+        draw_four_point_star(
+            painter,
+            star_center,
+            (size.y * 0.24).clamp(5.0, 8.5),
+            PARCHMENT_CREAM,
+        );
+    }
+
+    let galley = painter.layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(13.5),
+        text_color,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+    response
+}
+
+pub fn draw_hoyolab_outline_cta(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let radius = CornerRadius::same((size.y * 0.5).round() as u8);
+    let fill = if hovered {
+        BG_SURFACE_HOVER
+    } else {
+        BG_SURFACE
+    };
+    let border = if hovered { GOLD_BRIGHT } else { GOLD_PRIMARY };
+    let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius,
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(13.0),
+        text_color,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+    response
+}
+
 // ---------------------------------------------------------------------------
 // Pure Painter Vector Icons (zero emojis)
 // ---------------------------------------------------------------------------
@@ -399,6 +619,14 @@ pub enum VectorIcon {
     PinnedFilter,
     ExternalLink,
     Route,
+    Settings,
+    MoreDots,
+    Layers,
+    SwitchArrows,
+    Check,
+    User,
+    Backpack,
+    Waypoint,
 }
 
 pub fn draw_vector_icon(
@@ -666,6 +894,116 @@ pub fn draw_vector_icon(
             painter.circle_filled(p3, r * 0.24, color);
             painter.circle_stroke(p1, r * 0.15, thin);
         }
+        VectorIcon::Settings => {
+            painter.circle_stroke(center, r * 0.36, stroke);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = Vec2::new(ang.cos(), ang.sin());
+                painter.line_segment([center + dir * (r * 0.56), center + dir * (r * 0.84)], stroke);
+            }
+        }
+        VectorIcon::MoreDots => {
+            let dot_r = (r * 0.17).max(1.4);
+            for dx in [-r * 0.58, 0.0, r * 0.58] {
+                painter.circle_filled(center + Vec2::new(dx, 0.0), dot_r, color);
+            }
+        }
+        VectorIcon::Layers => {
+            let top = vec![
+                center + Vec2::new(0.0, -r * 0.72),
+                center + Vec2::new(r * 0.72, -r * 0.28),
+                center + Vec2::new(0.0, r * 0.16),
+                center + Vec2::new(-r * 0.72, -r * 0.28),
+            ];
+            painter.add(Shape::closed_line(top, stroke));
+            painter.line(
+                vec![
+                    center + Vec2::new(-r * 0.66, r * 0.08),
+                    center + Vec2::new(0.0, r * 0.46),
+                    center + Vec2::new(r * 0.66, r * 0.08),
+                ],
+                thin,
+            );
+            painter.line(
+                vec![
+                    center + Vec2::new(-r * 0.66, r * 0.42),
+                    center + Vec2::new(0.0, r * 0.80),
+                    center + Vec2::new(r * 0.66, r * 0.42),
+                ],
+                thin,
+            );
+        }
+        VectorIcon::SwitchArrows => {
+            // Top arrow right
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.68, -r * 0.28), center + Vec2::new(r * 0.68, -r * 0.28)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(r * 0.34, -r * 0.58), center + Vec2::new(r * 0.68, -r * 0.28)],
+                stroke,
+            );
+            // Bottom arrow left
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.68, r * 0.28), center + Vec2::new(r * 0.68, r * 0.28)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(-r * 0.68, r * 0.28), center + Vec2::new(-r * 0.34, r * 0.58)],
+                stroke,
+            );
+        }
+        VectorIcon::Check => {
+            painter.line(
+                vec![
+                    center + Vec2::new(-r * 0.58, r * 0.04),
+                    center + Vec2::new(-r * 0.14, r * 0.48),
+                    center + Vec2::new(r * 0.62, -r * 0.44),
+                ],
+                stroke,
+            );
+        }
+        VectorIcon::User => {
+            painter.circle_stroke(center + Vec2::new(0.0, -r * 0.34), r * 0.30, stroke);
+            let mut arc = Vec::with_capacity(10);
+            for i in 0..=8 {
+                let t = i as f32 / 8.0;
+                let ang = std::f32::consts::PI * (1.0 + t);
+                arc.push(
+                    center
+                        + Vec2::new(0.0, r * 0.68)
+                        + Vec2::new(ang.cos() * r * 0.62, ang.sin() * r * 0.42),
+                );
+            }
+            painter.line(arc, stroke);
+        }
+        VectorIcon::Backpack => {
+            let body = Rect::from_min_max(
+                center + Vec2::new(-r * 0.64, -r * 0.32),
+                center + Vec2::new(r * 0.64, r * 0.66),
+            );
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.line(
+                vec![
+                    center + Vec2::new(-r * 0.30, -r * 0.32),
+                    center + Vec2::new(-r * 0.30, -r * 0.66),
+                    center + Vec2::new(r * 0.30, -r * 0.66),
+                    center + Vec2::new(r * 0.30, -r * 0.32),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(body.left(), center.y + r * 0.05),
+                    Pos2::new(body.right(), center.y + r * 0.05),
+                ],
+                thin,
+            );
+            painter.circle_filled(center + Vec2::new(0.0, r * 0.05), (r * 0.14).max(1.2), color);
+        }
+        VectorIcon::Waypoint => {
+            draw_four_point_star(painter, center, r * 0.84, color);
+        }
     }
 }
 
@@ -723,7 +1061,7 @@ mod tests {
     fn bg_panel_hud_matches_unmultiplied_alpha_token() {
         assert_eq!(
             BG_PANEL_HUD,
-            Color32::from_rgba_unmultiplied(28, 31, 43, 238)
+            Color32::from_rgba_unmultiplied(44, 50, 61, 240)
         );
     }
 
@@ -754,14 +1092,34 @@ mod tests {
             VectorIcon::PinnedFilter,
             VectorIcon::ExternalLink,
             VectorIcon::Route,
+            VectorIcon::Settings,
+            VectorIcon::MoreDots,
+            VectorIcon::Layers,
+            VectorIcon::SwitchArrows,
+            VectorIcon::Check,
+            VectorIcon::User,
+            VectorIcon::Backpack,
+            VectorIcon::Waypoint,
         ];
 
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             genshin_hud_frame().show(ui, |ui| {
                 ui.label(egui::RichText::new("Teyvat Map").font(serif_font(16.0)));
                 draw_ornate_divider(ui);
                 let _ = genshin_pill_button(ui, "Định vị ảnh", false, true, Vec2::new(120.0, 30.0));
                 let _ = genshin_pill_button(ui, "Trực tiếp", true, false, Vec2::new(100.0, 30.0));
+                let _ = draw_hoyolab_toggle_switch(ui, true, true, Vec2::new(56.0, 28.0));
+                let _ = draw_hoyolab_toggle_switch(ui, false, true, Vec2::new(56.0, 28.0));
+                let _ = draw_hoyolab_primary_cta(
+                    ui,
+                    "Làm mới",
+                    Some(VectorIcon::Refresh),
+                    true,
+                    Vec2::new(180.0, 36.0),
+                    true,
+                    None,
+                );
+                let _ = draw_hoyolab_outline_cta(ui, "Ghim Nhiều", Vec2::new(120.0, 34.0), true);
             });
             genshin_card_frame(true).show(ui, |ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 48.0), Sense::hover());
@@ -772,7 +1130,32 @@ mod tests {
                 }
             });
         });
-
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn contrast_ratio_is_symmetric_and_matches_bw_bounds() {
+        let bw = contrast_ratio(Color32::WHITE, Color32::BLACK);
+        let wb = contrast_ratio(Color32::BLACK, Color32::WHITE);
+        assert!((bw - 21.0).abs() < 0.01, "bw={bw}");
+        assert!((bw - wb).abs() < 1e-6);
+        assert!((contrast_ratio(GOLD_PRIMARY, GOLD_PRIMARY) - 1.0).abs() < 1e-6);
+        assert!(relative_luminance(Color32::BLACK) < 1e-6);
+        assert!((relative_luminance(Color32::WHITE) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn accent_and_status_tokens_meet_readable_contrast() {
+        for (name, fg, bg) in [
+            ("GOLD_PRIMARY on BG_PANEL", GOLD_PRIMARY, BG_PANEL),
+            ("GOLD_BRIGHT on BG_SURFACE", GOLD_BRIGHT, BG_SURFACE),
+            ("STATUS_LIVE_FG on STATUS_LIVE_BG", STATUS_LIVE_FG, STATUS_LIVE_BG),
+            ("STATUS_ERR_FG on STATUS_ERR_BG", STATUS_ERR_FG, STATUS_ERR_BG),
+            ("TEXT_MUTED on BG_VOID", TEXT_MUTED, BG_VOID),
+        ] {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(ratio >= 4.5, "{name} ratio {ratio:.2} < 4.5");
+        }
     }
 }

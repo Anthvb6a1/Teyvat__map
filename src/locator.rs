@@ -3586,4 +3586,290 @@ mod tests {
         assert!(sub_x > 5.0 && sub_x < 5.5, "sub_x={sub_x}");
         assert!((sub_y - 4.0).abs() < 1e-5, "sub_y={sub_y}");
     }
+
+    #[test]
+    fn mat_from_bgr_bytes_and_npy_parser_validate_inputs() {
+        let bgr = vec![10u8, 20, 30, 40, 50, 60];
+        let mat = mat_from_bgr_bytes(&bgr, 2, 1).unwrap();
+        assert_eq!(mat.cols(), 2);
+        assert_eq!(mat.rows(), 1);
+        assert!(mat_from_bgr_bytes(&bgr, 3, 1).is_err());
+        assert!(mat_from_bgr_bytes(&[], 0, 1).is_err());
+
+        assert!(parse_npy_header(b"BADMAGIC").is_err());
+        let bad_dtype = b"\x93NUMPY\x01\x00\x3c\x00{'descr': '<i4', 'fortran_order': False, 'shape': (2, 2), }   \n";
+        assert!(read_npy_f32_bytes(bad_dtype).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("teyvat_npy_u8_{}.npy", std::process::id()));
+        write_npy_u8(&tmp, 2, 3, &[1, 2, 3, 4, 5, 6]).unwrap();
+        let raw = std::fs::read(&tmp).unwrap();
+        let hdr = parse_npy_header(&raw).unwrap();
+        assert_eq!(hdr.descr, "|u1");
+        assert_eq!(hdr.shape, vec![2, 3]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn collect_leaf_anchor_boxes_extracts_leaves_only() {
+        let anchors = vec![Anchor {
+            id: "1".into(),
+            name: "Parent".into(),
+            l_x: 0.0,
+            l_y: 0.0,
+            r_x: 100.0,
+            r_y: 100.0,
+            parent_id: String::new(),
+            children: vec![
+                Anchor {
+                    id: "2".into(),
+                    name: "Leaf1".into(),
+                    l_x: 10.0,
+                    l_y: 10.0,
+                    r_x: 30.0,
+                    r_y: 30.0,
+                    parent_id: "1".into(),
+                    children: Vec::new(),
+                },
+                Anchor {
+                    id: "3".into(),
+                    name: "Leaf2".into(),
+                    l_x: 40.0,
+                    l_y: 40.0,
+                    r_x: 60.0,
+                    r_y: 60.0,
+                    parent_id: "1".into(),
+                    children: Vec::new(),
+                },
+            ],
+        }];
+        let boxes = collect_leaf_anchor_boxes(&anchors);
+        assert_eq!(boxes, vec![(10.0, 10.0, 30.0, 30.0), (40.0, 40.0, 60.0, 60.0)]);
+    }
+
+    #[test]
+    fn fit_affine_candidate_recovers_transform_with_outliers_and_rejects_bad() {
+        // Too few or mismatched length
+        assert!(TeyvatMinimapLocator::fit_affine_candidate(
+            &[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+            &[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+            96.0,
+            4.5,
+            0.25,
+            2.5,
+        )
+        .is_none());
+
+        // Test RANSAC branch (n > 28) with synthetic scale=0.833, angle=2 deg, and 5 outliers
+        let scale = 0.833f64;
+        let theta = 2.0f64.to_radians();
+        let a = scale * theta.cos();
+        let b = scale * theta.sin();
+        let tx = 500.0f64;
+        let ty = 300.0f64;
+        let mut q_pts = Vec::new();
+        let mut m_pts = Vec::new();
+        for i in 0..32 {
+            let qx = 20.0 + ((i * 37) % 140) as f64;
+            let qy = 20.0 + ((i * 53) % 140) as f64;
+            q_pts.push([qx as f32, qy as f32]);
+            if i < 27 {
+                let mx = a * qx - b * qy + tx;
+                let my = b * qx + a * qy + ty;
+                m_pts.push([mx as f32, my as f32]);
+            } else {
+                m_pts.push([9999.0, -9999.0]);
+            }
+        }
+        let (inliers, _, cx, cy, est_scale, est_ang) =
+            TeyvatMinimapLocator::fit_affine_candidate(&q_pts, &m_pts, 96.0, 4.5, 0.25, 2.5)
+                .expect("RANSAC should recover similarity");
+        assert!(inliers >= 25, "inliers={inliers}");
+        let exp_cx = a * 96.0 - b * 96.0 + tx;
+        let exp_cy = b * 96.0 + a * 96.0 + ty;
+        assert!((cx - exp_cx).abs() < 1.0, "cx={cx} vs {exp_cx}");
+        assert!((cy - exp_cy).abs() < 1.0, "cy={cy} vs {exp_cy}");
+        assert!((est_scale - scale).abs() < 0.02);
+        assert!((est_ang - 2.0).abs() < 0.5);
+
+        // Rejects large rotation (>= 8 deg)
+        let bad_theta = 25.0f64.to_radians();
+        let bad_m: Vec<[f32; 2]> = q_pts[..8]
+            .iter()
+            .map(|&[qx, qy]| {
+                let x = qx as f64;
+                let y = qy as f64;
+                [
+                    (bad_theta.cos() * x - bad_theta.sin() * y + 100.0) as f32,
+                    (bad_theta.sin() * x + bad_theta.cos() * y + 100.0) as f32,
+                ]
+            })
+            .collect();
+        assert!(TeyvatMinimapLocator::fit_affine_candidate(
+            &q_pts[..8],
+            &bad_m,
+            96.0,
+            4.5,
+            0.25,
+            2.5,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn extract_minimap_handles_fullscreen_cropped_and_too_small() {
+        let too_small =
+            Mat::new_rows_cols_with_default(32, 32, core::CV_8UC3, Scalar::all(100.0)).unwrap();
+        assert!(TeyvatMinimapLocator::extract_minimap(&too_small, None).is_err());
+
+        // Cropped 220x220 with cyan arrow slightly off-center at (112, 108)
+        let mut cropped =
+            Mat::new_rows_cols_with_default(220, 220, core::CV_8UC3, Scalar::all(90.0)).unwrap();
+        {
+            let bytes = cropped.data_bytes_mut().unwrap();
+            for y in 105..=111 {
+                for x in 109..=115 {
+                    let off = (y * 220 + x) * 3;
+                    bytes[off] = 255;
+                    bytes[off + 1] = 240;
+                    bytes[off + 2] = 0;
+                }
+            }
+        }
+        let ex_crop = TeyvatMinimapLocator::extract_minimap(&cropped, None).unwrap();
+        assert_eq!(ex_crop.mode, "cropped_minimap");
+        assert!(ex_crop.has_cyan_arrow);
+        assert!((ex_crop.center.0 - 112).abs() <= 2);
+        assert!((ex_crop.center.1 - 108).abs() <= 2);
+        assert_eq!(ex_crop.r, NORM_RADIUS);
+
+        // Fullscreen ROI 300x260 with full_size=(1920, 1080)
+        let mut roi =
+            Mat::new_rows_cols_with_default(260, 300, core::CV_8UC3, Scalar::all(80.0)).unwrap();
+        {
+            let bytes = roi.data_bytes_mut().unwrap();
+            for y in 127..=133 {
+                for x in 173..=179 {
+                    let off = (y * 300 + x) * 3;
+                    bytes[off] = 255;
+                    bytes[off + 1] = 235;
+                    bytes[off + 2] = 0;
+                }
+            }
+        }
+        let ex_hud = TeyvatMinimapLocator::extract_minimap(&roi, Some((1920, 1080))).unwrap();
+        assert_eq!(ex_hud.mode, "fullscreen_hud");
+        assert!(ex_hud.has_cyan_arrow);
+        assert_eq!(ex_hud.r, NORM_RADIUS);
+    }
+
+    #[test]
+    fn build_index_load_locate_global_and_track_frame_end_to_end() {
+        let base = std::env::temp_dir().join(format!("teyvat_loc_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tile_dir = base.join("tiles").join("-2");
+        let idx_dir = base.join("index");
+        std::fs::create_dir_all(&tile_dir).unwrap();
+
+        // Build a non-periodic deterministic 512x512 textured z1 tile at -2/4_4.webp -> z0=[0..1024, 0..1024]
+        let side = 512i32;
+        let mut tile_gray =
+            Mat::new_rows_cols_with_default(side, side, core::CV_8UC1, Scalar::all(120.0)).unwrap();
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        for _ in 0..450 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let cx = 16 + ((rng >> 32) as i32).rem_euclid(side - 32);
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let cy = 16 + ((rng >> 32) as i32).rem_euclid(side - 32);
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let rad = 3 + ((rng >> 32) as i32).rem_euclid(14);
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let col = 20 + ((rng >> 32) as i32).rem_euclid(215);
+            let _ = imgproc::circle(
+                &mut tile_gray,
+                core::Point::new(cx, cy),
+                rad,
+                Scalar::all(col as f64),
+                -1,
+                imgproc::LINE_AA,
+                0,
+            );
+        }
+        let tile_path = tile_dir.join("4_4.webp");
+        imgcodecs::imwrite(
+            &*tile_path.to_string_lossy(),
+            &tile_gray,
+            &Vector::new(),
+        )
+        .unwrap();
+
+        build_index_from_tiles(&base.join("tiles"), &idx_dir, |_| {}).unwrap();
+        let mut loc = TeyvatMinimapLocator::load(&idx_dir).unwrap();
+        assert!(loc.keypoint_count() >= 50, "kps={}", loc.keypoint_count());
+
+        // Synthesize a 220x220 BGR minimap crop centered at z1=(256,256) => z0=(512,512).
+        // NORM_RADIUS=85 -> minimap diameter=170; at scale_z1=0.833, 170 px spans ~142 px in z1.
+        let make_crop_bgr = |cx_z1: f64, cy_z1: f64| -> Mat {
+            let patch_side = (170.0f64 * 0.833).round() as i32;
+            let half = patch_side / 2;
+            let x0 = cx_z1.round() as i32 - half;
+            let y0 = cy_z1.round() as i32 - half;
+            let patch = Mat::roi(&tile_gray, core::Rect::new(x0, y0, patch_side, patch_side)).unwrap();
+            let mut inner = Mat::default();
+            imgproc::resize(
+                &patch,
+                &mut inner,
+                Size::new(170, 170),
+                0.0,
+                0.0,
+                imgproc::INTER_LINEAR,
+            )
+            .unwrap();
+            let mut canvas_gray =
+                Mat::new_rows_cols_with_default(220, 220, core::CV_8UC1, Scalar::all(40.0)).unwrap();
+            let mut dst_roi = Mat::roi_mut(&mut canvas_gray, core::Rect::new(25, 25, 170, 170)).unwrap();
+            inner.copy_to(&mut dst_roi).unwrap();
+            let mut bgr = Mat::default();
+            imgproc::cvt_color(
+                &canvas_gray,
+                &mut bgr,
+                imgproc::COLOR_GRAY2BGR,
+                0,
+                AlgorithmHint::ALGO_HINT_DEFAULT,
+            )
+            .unwrap();
+            let bytes = bgr.data_bytes_mut().unwrap();
+            for y in 107..=113 {
+                for x in 107..=113 {
+                    let off = (y * 220 + x) * 3;
+                    bytes[off] = 255;
+                    bytes[off + 1] = 240;
+                    bytes[off + 2] = 0;
+                }
+            }
+            bgr
+        };
+
+        let frame1 = make_crop_bgr(256.0, 256.0);
+        let res1 = loc
+            .locate_global(&frame1, 64, None)
+            .unwrap()
+            .expect("synthetic global locate should succeed");
+        assert!((res1.x_z0 - 512.0).abs() < 6.0, "x_z0={}", res1.x_z0);
+        assert!((res1.y_z0 - 512.0).abs() < 6.0, "y_z0={}", res1.y_z0);
+
+        // Tracking session: initial -> stationary -> shifted
+        let mut sess: Option<TrackingSession> = None;
+        let t1 = loc.track_frame(&frame1, &mut sess, None, 64).unwrap().unwrap();
+        assert!((t1.x_z0 - 512.0).abs() < 6.0);
+
+        let t2 = loc.track_frame(&frame1, &mut sess, None, 64).unwrap().unwrap();
+        assert_eq!(t2.stage, "stationary");
+
+        let frame3 = make_crop_bgr(264.0, 250.0);
+        let t3 = loc.track_frame(&frame3, &mut sess, None, 64).unwrap().unwrap();
+        assert!((t3.x_z0 - 528.0).abs() < 8.0, "t3.x_z0={}", t3.x_z0);
+        assert!((t3.y_z0 - 500.0).abs() < 8.0, "t3.y_z0={}", t3.y_z0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

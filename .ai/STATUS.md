@@ -1,17 +1,16 @@
 # Project Status
 
-- **Updated:** 2026-12-07 01:40
-- **Branch / Focus:** `main` — Bù lệch tọa độ vùng đảo ngoài khơi (Inazuma & Khu Nghỉ Dưỡng Nhàn Nhã) giữa tile AppSample (`v72-rc1`) và dữ liệu HoYoLab
+- **Updated:** 2026-12-12 11:19
+- **Branch / Focus:** `main` — Clone giao diện & tải asset chính thức từ HoYoLAB Interactive Map
 
 ## Vừa làm xong
-- Quét đối chiếu toàn bộ 65 `Anchor` của Teyvat giữa `map_z1_gray.npy` (HoYoLab) và AppSample `v72-rc1` (`z=12`/`z=13`): chỉ có 2 cụm đảo bị dịch trên AppSample là **Inazuma** (`dx = -2202.9, dy = 0.6`) và **Khu Nghỉ Dưỡng Nhàn Nhã** bên Natlan (`dx = +2000.7, dy = 0.1`); toàn bộ đất liền, Nod-Krai và Snezhnaya khớp chuẩn.
-- Gom cấu hình bù tọa độ thành bảng `APPSAMPLE_REGION_OFFSETS` tại [src/config.rs](file:///d:/Teyvat__map/src/config.rs) (`hoyolab_xy_to_display_xy`, `hoyolab_box_to_display_box`).
-- Áp dụng bù tọa độ khi nạp markers, anchor hiển thị, tầng ngầm hiển thị và kết quả định vị trong [src/app.rs](file:///d:/Teyvat__map/src/app.rs), giữ nguyên tọa độ HoYoLab gốc cho `TeyvatMinimapLocator` (`anchors_leaf_boxes`, `locator_underground_data`).
-- Chạy `cargo test --release`: **58/58** unit test pass (`0 failed`).
+- Tải 12 asset PNG chính thức từ HoYoLAB vào [icons_data/ui/](file:///d:/Teyvat__map/icons_data/ui/) và tạo module [src/ui_assets.rs](file:///d:/Teyvat__map/src/ui_assets.rs) nạp texture cho app.
+- Cập nhật bảng màu HoYoLAB (`#2C323D`, `#323846`, `#3B4252`, `#DAC69C`, `#E7D8B3`, `#F4EFE8`), font Segoe UI và thêm các widget đặc trưng (`draw_hoyolab_toggle_switch`, `draw_hoyolab_primary_cta`, `draw_hoyolab_outline_cta`, 8 `VectorIcon` mới) trong [src/theme.rs](file:///d:/Teyvat__map/src/theme.rs).
+- Thiết kế lại hoàn toàn giao diện desktop theo bản web HoYoLAB trong [src/ui_sidebar.rs](file:///d:/Teyvat__map/src/ui_sidebar.rs), [src/ui_overlay.rs](file:///d:/Teyvat__map/src/ui_overlay.rs) và đấu nối vào [src/app.rs](file:///d:/Teyvat__map/src/app.rs) (bảng lọc nổi 2 cột rail + lưới 4 cột, dropdown chọn khu vực, thanh pill ghim đang bật, toolbar nổi phải, zoom slider kim cương, bộ lọc tầng + switch Điểm Dịch Chuyển, modal Thiết Lập & Đồng Bộ HoYoMap, popup điểm HoYoLAB).
+- Kiểm thử toàn diện: `cargo test` (debug) **105 + 2 pass**, `cargo test --release` **105 + 2 pass**, `cargo clippy --all-targets` pass (`0 errors`), `cargo build --release` và `--self-check` đạt `SELF_CHECK_PASSED`.
 
 ## Đang dở / Vấn đề cần lưu ý
-- Còn 9 cảnh báo `dead_code` cũ ở `src/config.rs`, `src/data.rs`, `src/locator.rs`, `src/underground_locator.rs`.
-- Nếu muốn mở rộng sang test thực tế trên game hoặc chạy `--self-check`, có thể chạy trực tiếp `target\release\teyvat_map.exe`.
+- Chưa test live capture trực tiếp trên cửa sổ game đang chạy (`--test-capture`) vì cần tiến trình Genshin Impact mở sẵn.
 
 ## Bước tiếp theo
-- Commit thay đổi chuyển `src_test_HD/` sang `src/` nếu đã sẵn sàng lưu snapshot Git.
+- Mở app để kiểm tra trực quan giao diện mới với dữ liệu thật và commit khi hài lòng.

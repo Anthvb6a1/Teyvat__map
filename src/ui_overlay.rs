@@ -1,17 +1,21 @@
 use crate::data::{elevation_label, underground_depth_label, Anchor, PointInfo};
 use crate::theme::{
-    self, VectorIcon, ANEMO_ACCENT, BG_PANEL_HUD, BG_SURFACE, BG_SURFACE_ACTIVE, BG_SURFACE_HOVER,
-    BG_VOID, BORDER_SUBTLE, GOLD_BRIGHT, GOLD_MUTED, GOLD_PRIMARY, STATUS_ERR_FG, STATUS_LIVE_BG,
-    STATUS_LIVE_FG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    self, VectorIcon, ANEMO_ACCENT, BG_PANEL, BG_PANEL_HUD, BG_RAIL, BG_SURFACE, BG_SURFACE_ACTIVE,
+    BG_SURFACE_HOVER, BORDER_SUBTLE, GOLD_BRIGHT, GOLD_MUTED, GOLD_PRIMARY, PARCHMENT_CREAM,
+    STATUS_ERR_FG, STATUS_LIVE_BG, STATUS_LIVE_FG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui_assets::UiAssets;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke,
-    StrokeKind, TextureHandle, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, Sense, Shadow,
+    Shape, Stroke, StrokeKind, TextureHandle, Vec2,
 };
 
+#[allow(dead_code)]
 pub struct MapOverlayState<'a> {
     pub canvas_rect: Rect,
     pub sidebar_open: bool,
+    pub sidebar_right_x: Option<f32>,
+    pub ui_assets: &'a UiAssets,
     pub zoom: f64,
     pub min_zoom: f64,
     pub max_zoom: f64,
@@ -32,6 +36,20 @@ pub struct MapOverlayState<'a> {
     pub show_anchors: bool,
     pub show_pinned_markers: bool,
     pub pinned_markers_count: usize,
+    pub waypoints_quick_on: bool,
+    pub route_drawer_open: bool,
+    pub locator_drawer_open: bool,
+    pub has_active_route: bool,
+    pub auto_bubble_enabled: bool,
+    pub hoyomap_has_cookie: bool,
+    pub hoyomap_sync_busy: bool,
+    pub hoyomap_status_text: &'a str,
+    pub hoyomap_error_text: Option<&'a str>,
+    pub hoyomap_cookie_input: &'a mut String,
+    pub altitude_menu_open: &'a mut bool,
+    pub more_menu_open: &'a mut bool,
+    pub settings_modal_open: &'a mut bool,
+    pub hoyomap_modal_open: &'a mut bool,
     pub is_live: bool,
     pub locator_ready: bool,
     pub player_pos: Option<[f64; 2]>,
@@ -39,6 +57,7 @@ pub struct MapOverlayState<'a> {
     pub show_debug_hud: &'a mut bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayAction {
     OpenSidebar,
@@ -49,6 +68,15 @@ pub enum OverlayAction {
     ToggleMarkers,
     ToggleUnderground,
     SetUndergroundDepth(u8),
+    SetSurfaceMode,
+    SetUndergroundMode(u8),
+    ToggleWaypointsQuick,
+    ToggleRouteDrawer,
+    ToggleLocatorDrawer,
+    ToggleAutoBubble,
+    SyncHoyomap,
+    SaveHoyomapCookieAndSync,
+    ClearHoyomapCookie,
     ToggleAnchors,
     TogglePinnedMarkers,
     FocusPlayer,
@@ -75,14 +103,15 @@ fn push_action_if_clicked(actions: &mut Vec<OverlayAction>, clicked: bool, actio
     }
 }
 
-fn icon_button(
+fn toolbar_button(
     ui: &mut egui::Ui,
     icon: VectorIcon,
     active: bool,
+    live_green: bool,
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let size = Vec2::splat(34.0);
+    let size = Vec2::splat(40.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -91,36 +120,31 @@ fn icon_button(
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
-    let live_active = icon == VectorIcon::LiveRadar && active && enabled;
-    let fill = if live_active {
+    let fill = if live_green && enabled {
         STATUS_LIVE_BG
     } else if !enabled {
         BG_PANEL_HUD
     } else if active || pressed {
-        if active {
-            BG_SURFACE_ACTIVE
-        } else {
-            BG_SURFACE_HOVER
-        }
+        BG_SURFACE_ACTIVE
     } else if hovered {
         BG_SURFACE_HOVER
     } else {
         BG_PANEL_HUD
     };
-    let border = if live_active {
+    let border = if live_green && enabled {
         STATUS_LIVE_FG
     } else if hovered || pressed {
         GOLD_BRIGHT
     } else if active {
         GOLD_PRIMARY
     } else {
-        BORDER_SUBTLE
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
     };
-    let icon_color = if live_active {
+    let icon_color = if live_green && enabled {
         STATUS_LIVE_FG
     } else if !enabled {
         TEXT_MUTED
-    } else if active {
+    } else if active || hovered {
         GOLD_BRIGHT
     } else {
         TEXT_PRIMARY
@@ -128,9 +152,65 @@ fn icon_button(
 
     ui.painter().rect(
         rect,
+        CornerRadius::same(10),
+        fill,
+        Stroke::new(if hovered || active { 1.2 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    theme::draw_vector_icon(
+        ui.painter(),
+        rect.center(),
+        theme::ICON_LG,
+        icon,
+        icon_color,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = Vec2::splat(32.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && response.hovered();
+    let fill = if active {
+        BG_SURFACE_ACTIVE
+    } else if hovered {
+        BG_SURFACE_HOVER
+    } else {
+        BG_SURFACE
+    };
+    let border = if hovered {
+        GOLD_BRIGHT
+    } else if active {
+        GOLD_PRIMARY
+    } else {
+        BORDER_SUBTLE
+    };
+    let icon_color = if !enabled {
+        TEXT_MUTED
+    } else if active || hovered {
+        GOLD_BRIGHT
+    } else {
+        TEXT_PRIMARY
+    };
+    ui.painter().rect(
+        rect,
         CornerRadius::same(8),
         fill,
-        Stroke::new(if hovered || active { 1.2 } else { 0.8 }, border),
+        Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
     theme::draw_vector_icon(
@@ -161,6 +241,17 @@ pub fn slider_ratio_to_zoom(ratio: f32, min_zoom: f64, max_zoom: f64) -> f64 {
     min_zoom + f64::from(ratio.clamp(0.0, 1.0)) * (max_zoom - min_zoom)
 }
 
+fn draw_shadowed_label(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId, color: Color32) {
+    painter.text(
+        pos + Vec2::new(1.0, 1.0),
+        Align2::LEFT_TOP,
+        text,
+        font.clone(),
+        Color32::from_black_alpha(190),
+    );
+    painter.text(pos, Align2::LEFT_TOP, text, font, color);
+}
+
 pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> OverlayOutput {
     let ctx = ui.ctx().clone();
     let pointer = ctx.input(|input| input.pointer.hover_pos());
@@ -168,347 +259,557 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
     let mut pointer_over_overlay = false;
     let canvas = state.canvas_rect;
 
-    if !state.sidebar_open {
-        let tab = egui::Area::new(egui::Id::unique("overlay_sidebar_expand"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::new(canvas.left() + 10.0, canvas.top() + 20.0))
-            .constrain_to(canvas)
-            .show(&ctx, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(36.0, 40.0), Sense::click());
-                let hovered = response.hovered();
+    // -----------------------------------------------------------------------
+    // 1. Top-Right Vertical Floating Toolbar (40px wide, 10px gaps)
+    // -----------------------------------------------------------------------
+    let toolbar_x = (canvas.right() - 58.0).max(canvas.left() + 8.0);
+    let toolbar_y = canvas.top() + 18.0;
+    let toolbar = egui::Area::new(egui::Id::unique("hoyolab_top_right_toolbar"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(toolbar_x, toolbar_y))
+        .constrain_to(canvas)
+        .show(&ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 10.0);
+            ui.vertical(|ui| {
+                // Card 1: User Avatar + More Dots (40x82)
+                let (c1_rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 82.0), Sense::hover());
                 ui.painter().rect(
-                    rect,
+                    c1_rect,
                     CornerRadius::same(10),
                     BG_PANEL_HUD,
-                    Stroke::new(1.0, if hovered { GOLD_BRIGHT } else { GOLD_MUTED }),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                    StrokeKind::Inside,
+                );
+                let top_half = Rect::from_min_size(c1_rect.min, Vec2::new(40.0, 41.0));
+                let bot_half = Rect::from_min_size(
+                    Pos2::new(c1_rect.left(), c1_rect.top() + 41.0),
+                    Vec2::new(40.0, 41.0),
+                );
+
+                let av_resp = ui
+                    .interact(top_half, egui::Id::unique("tb_user_avatar"), Sense::click())
+                    .on_hover_text("Đồng bộ HoYoMap & Tài khoản");
+                if av_resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        top_half,
+                        CornerRadius {
+                            nw: 10,
+                            ne: 10,
+                            se: 0,
+                            sw: 0,
+                        },
+                        BG_SURFACE_HOVER,
+                    );
+                }
+                let av_circle = Rect::from_center_size(top_half.center(), Vec2::splat(26.0));
+                ui.painter()
+                    .circle_filled(av_circle.center(), 13.0, BG_SURFACE);
+                if let Some(tex) = &state.ui_assets.guest_avatar {
+                    ui.painter().image(
+                        tex.id(),
+                        av_circle.shrink(1.0),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    theme::draw_vector_icon(
+                        ui.painter(),
+                        av_circle.center(),
+                        15.0,
+                        VectorIcon::User,
+                        TEXT_PRIMARY,
+                    );
+                }
+                if state.hoyomap_has_cookie {
+                    ui.painter().circle_filled(
+                        Pos2::new(av_circle.right() - 2.0, av_circle.bottom() - 2.0),
+                        4.0,
+                        STATUS_LIVE_FG,
+                    );
+                }
+                if av_resp.clicked() {
+                    *state.hoyomap_modal_open = !*state.hoyomap_modal_open;
+                    if *state.hoyomap_modal_open {
+                        *state.settings_modal_open = false;
+                        *state.more_menu_open = false;
+                        *state.altitude_menu_open = false;
+                    }
+                }
+                track_response(&av_resp, pointer, &mut pointer_over_overlay);
+
+                // Divider
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(c1_rect.left() + 8.0, c1_rect.center().y),
+                        Pos2::new(c1_rect.right() - 8.0, c1_rect.center().y),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                );
+
+                // More Dots
+                let more_resp = ui
+                    .interact(bot_half, egui::Id::unique("tb_more_dots"), Sense::click())
+                    .on_hover_text("Tùy chọn hiển thị & Debug");
+                if more_resp.hovered() || *state.more_menu_open {
+                    if more_resp.hovered() {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect_filled(
+                        bot_half,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            se: 10,
+                            sw: 10,
+                        },
+                        if *state.more_menu_open {
+                            BG_SURFACE_ACTIVE
+                        } else {
+                            BG_SURFACE_HOVER
+                        },
+                    );
+                }
+                theme::draw_vector_icon(
+                    ui.painter(),
+                    bot_half.center(),
+                    theme::ICON_MD,
+                    VectorIcon::MoreDots,
+                    if *state.more_menu_open {
+                        GOLD_BRIGHT
+                    } else {
+                        TEXT_PRIMARY
+                    },
+                );
+                if more_resp.clicked() {
+                    *state.more_menu_open = !*state.more_menu_open;
+                    if *state.more_menu_open {
+                        *state.settings_modal_open = false;
+                        *state.hoyomap_modal_open = false;
+                        *state.altitude_menu_open = false;
+                    }
+                }
+                track_response(&more_resp, pointer, &mut pointer_over_overlay);
+
+                // Card 2: Settings
+                let set_resp = toolbar_button(
+                    ui,
+                    VectorIcon::Settings,
+                    *state.settings_modal_open,
+                    false,
+                    true,
+                    "Thiết Lập",
+                );
+                track_response(&set_resp, pointer, &mut pointer_over_overlay);
+                if set_resp.clicked() {
+                    *state.settings_modal_open = !*state.settings_modal_open;
+                    if *state.settings_modal_open {
+                        *state.more_menu_open = false;
+                        *state.hoyomap_modal_open = false;
+                        *state.altitude_menu_open = false;
+                    }
+                }
+
+                // Card 3: Bubble Mode
+                let bub_resp = toolbar_button(
+                    ui,
+                    VectorIcon::Bubble,
+                    false,
+                    false,
+                    true,
+                    "Chế độ bong bóng nổi [B]",
+                );
+                track_response(&bub_resp, pointer, &mut pointer_over_overlay);
+                push_action_if_clicked(&mut actions, bub_resp.clicked(), OverlayAction::EnterBubble);
+
+                // Card 4: Route Planner Drawer
+                let route_resp = toolbar_button(
+                    ui,
+                    VectorIcon::Route,
+                    state.route_drawer_open || state.has_active_route,
+                    false,
+                    true,
+                    "Tuyến đường điều hướng",
+                );
+                track_response(&route_resp, pointer, &mut pointer_over_overlay);
+                push_action_if_clicked(
+                    &mut actions,
+                    route_resp.clicked(),
+                    OverlayAction::ToggleRouteDrawer,
+                );
+
+                // Card 5: Live Radar / Locator Drawer
+                let loc_resp = toolbar_button(
+                    ui,
+                    VectorIcon::LiveRadar,
+                    state.locator_drawer_open,
+                    state.is_live,
+                    true,
+                    "La bàn định vị Live [L]",
+                );
+                track_response(&loc_resp, pointer, &mut pointer_over_overlay);
+                push_action_if_clicked(
+                    &mut actions,
+                    loc_resp.clicked(),
+                    OverlayAction::ToggleLocatorDrawer,
+                );
+            });
+        });
+    track_response(&toolbar.response, pointer, &mut pointer_over_overlay);
+
+    // More Actions Popover
+    if *state.more_menu_open {
+        let pop_pos = Pos2::new((toolbar_x - 224.0).max(canvas.left() + 8.0), toolbar_y + 40.0);
+        let more_pop = egui::Area::new(egui::Id::unique("hoyolab_more_menu_popover"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pop_pos)
+            .constrain_to(canvas)
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .shadow(Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(196.0);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for (label, checked, action) in [
+                            ("Tên khu vực [K]", Some(state.show_anchors), OverlayAction::ToggleAnchors),
+                            ("Điểm đánh dấu [H]", Some(state.show_markers), OverlayAction::ToggleMarkers),
+                            ("Toàn bản đồ [Home]", None, OverlayAction::FitMap),
+                            (
+                                "Chi tiết kỹ thuật (Debug)",
+                                Some(*state.show_debug_hud),
+                                OverlayAction::ToggleDebugHud,
+                            ),
+                            ("Mở thư mục Log", None, OverlayAction::OpenLogFolder),
+                        ] {
+                            let r = popover_menu_row(ui, label, checked);
+                            track_response(&r, pointer, &mut pointer_over_overlay);
+                            if r.clicked() {
+                                actions.push(action);
+                                *state.more_menu_open = false;
+                            }
+                        }
+                    });
+            });
+        track_response(&more_pop.response, pointer, &mut pointer_over_overlay);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Bottom-Right HoYoLAB Vertical Zoom Slider (28x192px)
+    // -----------------------------------------------------------------------
+    let zoom_x = (canvas.right() - 46.0).max(canvas.left() + 8.0);
+    let zoom_y = (canvas.bottom() - 220.0).max(canvas.top() + 310.0);
+    let zoom_area = egui::Area::new(egui::Id::unique("hoyolab_zoom_slider"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(zoom_x, zoom_y))
+        .constrain_to(canvas)
+        .show(&ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+            ui.vertical_centered(|ui| {
+                let plus_resp = zoom_circle_button(ui, VectorIcon::Plus, "Phóng to (+)");
+                track_response(&plus_resp, pointer, &mut pointer_over_overlay);
+                push_action_if_clicked(&mut actions, plus_resp.clicked(), OverlayAction::ZoomIn);
+
+                let (track_rect, track_resp) =
+                    ui.allocate_exact_size(Vec2::new(26.0, 132.0), Sense::click_and_drag());
+                let bar_rect = Rect::from_center_size(track_rect.center(), Vec2::new(6.0, 124.0));
+                ui.painter().rect(
+                    bar_rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(44, 50, 61, 210),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(244, 239, 232, 130)),
+                    StrokeKind::Inside,
+                );
+                let ratio = zoom_to_slider_ratio(state.zoom, state.min_zoom, state.max_zoom);
+                let thumb_y = bar_rect.bottom() - bar_rect.height() * ratio;
+                let active_rect =
+                    Rect::from_min_max(Pos2::new(bar_rect.left(), thumb_y), bar_rect.right_bottom());
+                ui.painter()
+                    .rect_filled(active_rect, CornerRadius::same(3), GOLD_PRIMARY);
+
+                // 4-point cream diamond thumb
+                let thumb_center = Pos2::new(bar_rect.center().x, thumb_y);
+                theme::draw_diamond(
+                    ui.painter(),
+                    thumb_center,
+                    7.5,
+                    Color32::from_rgba_unmultiplied(26, 31, 41, 200),
+                );
+                theme::draw_diamond(ui.painter(), thumb_center, 6.2, PARCHMENT_CREAM);
+                ui.painter().circle_filled(thumb_center, 1.8, BG_RAIL);
+
+                if track_resp.hovered() || track_resp.dragged() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if track_resp.clicked() || track_resp.dragged() {
+                    if let Some(pos) = track_resp.interact_pointer_pos() {
+                        let new_ratio =
+                            ((bar_rect.bottom() - pos.y) / bar_rect.height().max(1.0))
+                                .clamp(0.0, 1.0);
+                        actions.push(OverlayAction::SetZoom(slider_ratio_to_zoom(
+                            new_ratio,
+                            state.min_zoom,
+                            state.max_zoom,
+                        )));
+                    }
+                }
+                track_response(&track_resp, pointer, &mut pointer_over_overlay);
+
+                let minus_resp = zoom_circle_button(ui, VectorIcon::Minus, "Thu nhỏ (-)");
+                track_response(&minus_resp, pointer, &mut pointer_over_overlay);
+                push_action_if_clicked(&mut actions, minus_resp.clicked(), OverlayAction::ZoomOut);
+            });
+        });
+    track_response(&zoom_area.response, pointer, &mut pointer_over_overlay);
+
+    // -----------------------------------------------------------------------
+    // 3. Bottom-Left HoYoLAB Map Switches ("Lọc theo tầng" + "Điểm Dịch Chuyển")
+    // -----------------------------------------------------------------------
+    let sw_x = state
+        .sidebar_right_x
+        .map(|r| r + 16.0)
+        .unwrap_or(canvas.left() + 20.0);
+    let sw_y = (canvas.bottom() - 138.0).max(canvas.top() + 100.0);
+    let mut alt_btn_rect = Rect::NOTHING;
+
+    let sw_area = egui::Area::new(egui::Id::unique("hoyolab_bottom_left_switches"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(sw_x, sw_y))
+        .constrain_to(canvas)
+        .show(&ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+            ui.vertical(|ui| {
+                let (lbl1_r, _) = ui.allocate_exact_size(Vec2::new(140.0, 18.0), Sense::hover());
+                draw_shadowed_label(
+                    ui.painter(),
+                    lbl1_r.min,
+                    "Lọc theo tầng",
+                    FontId::proportional(13.0),
+                    TEXT_PRIMARY,
+                );
+
+                let alt_text = if state.show_underground {
+                    format!("Tầng ngầm · {}", underground_depth_label(state.underground_depth))
+                } else {
+                    "Mặt đất".to_string()
+                };
+                let galley = ui.painter().layout_no_wrap(
+                    alt_text.clone(),
+                    FontId::proportional(12.5),
+                    TEXT_PRIMARY,
+                );
+                let pill_w = (galley.size().x + 52.0).clamp(118.0, 200.0);
+                let (pill_r, pill_resp) =
+                    ui.allocate_exact_size(Vec2::new(pill_w, 34.0), Sense::click());
+                alt_btn_rect = pill_r;
+                let hov = pill_resp.hovered();
+                if hov {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().rect(
+                    pill_r,
+                    CornerRadius::same(17),
+                    if *state.altitude_menu_open {
+                        BG_SURFACE_ACTIVE
+                    } else if hov {
+                        BG_SURFACE_HOVER
+                    } else {
+                        BG_PANEL_HUD
+                    },
+                    Stroke::new(
+                        1.0,
+                        if *state.altitude_menu_open || hov || state.show_underground {
+                            GOLD_PRIMARY
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                        },
+                    ),
                     StrokeKind::Inside,
                 );
                 theme::draw_vector_icon(
                     ui.painter(),
-                    rect.center(),
-                    theme::ICON_MD,
-                    VectorIcon::ChevronRight,
-                    if hovered { GOLD_BRIGHT } else { GOLD_PRIMARY },
+                    Pos2::new(pill_r.left() + 18.0, pill_r.center().y),
+                    15.0,
+                    VectorIcon::Layers,
+                    if state.show_underground {
+                        ANEMO_ACCENT
+                    } else {
+                        TEXT_PRIMARY
+                    },
                 );
-                theme::draw_diamond(
-                    ui.painter(),
-                    Pos2::new(rect.right() - 3.0, rect.center().y),
-                    2.0,
-                    GOLD_MUTED,
+                ui.painter().galley(
+                    Pos2::new(
+                        pill_r.left() + 33.0,
+                        pill_r.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    TEXT_PRIMARY,
                 );
-                if hovered {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().text(
+                    Pos2::new(pill_r.right() - 12.0, pill_r.center().y),
+                    Align2::RIGHT_CENTER,
+                    "▸",
+                    FontId::proportional(12.0),
+                    TEXT_SECONDARY,
+                );
+                if pill_resp.clicked() {
+                    *state.altitude_menu_open = !*state.altitude_menu_open;
+                    if *state.altitude_menu_open {
+                        *state.more_menu_open = false;
+                    }
                 }
+                track_response(&pill_resp, pointer, &mut pointer_over_overlay);
+
+                ui.add_space(4.0);
+                let (lbl2_r, _) = ui.allocate_exact_size(Vec2::new(140.0, 18.0), Sense::hover());
+                draw_shadowed_label(
+                    ui.painter(),
+                    lbl2_r.min,
+                    "Điểm Dịch Chuyển",
+                    FontId::proportional(13.0),
+                    TEXT_PRIMARY,
+                );
+
+                let wp_resp = theme::draw_hoyolab_toggle_switch(
+                    ui,
+                    state.waypoints_quick_on,
+                    true,
+                    Vec2::new(64.0, 32.0),
+                )
+                .on_hover_text("Bật/Tắt nhanh Điểm Dịch Chuyển & Thất Thiên Thần Tượng");
+                track_response(&wp_resp, pointer, &mut pointer_over_overlay);
                 push_action_if_clicked(
                     &mut actions,
-                    response.clicked(),
-                    OverlayAction::OpenSidebar,
+                    wp_resp.clicked(),
+                    OverlayAction::ToggleWaypointsQuick,
                 );
-                let response = response.on_hover_text("Mở bảng điều khiển");
-                track_response(&response, pointer, &mut pointer_over_overlay);
-            });
-        track_response(&tab.response, pointer, &mut pointer_over_overlay);
-    }
-
-    let zoom_height = 268.0;
-    let layer_height = 280.0;
-    let dock_height = zoom_height + layer_height + 8.0;
-    let dock_x = (canvas.right() - 64.0).max(canvas.left() + 4.0);
-    let dock_y = (canvas.center().y - dock_height * 0.5).clamp(
-        canvas.top() + 6.0,
-        (canvas.bottom() - dock_height - 6.0).max(canvas.top() + 6.0),
-    );
-
-    let dock = egui::Area::new(egui::Id::unique("genshin_map_control_dock"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(Pos2::new(dock_x, dock_y))
-        .constrain_to(canvas)
-        .show(&ctx, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
-            theme::genshin_hud_frame().show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    let response = icon_button(ui, VectorIcon::Plus, false, true, "Phóng to (+)");
-                    track_response(&response, pointer, &mut pointer_over_overlay);
-                    push_action_if_clicked(&mut actions, response.clicked(), OverlayAction::ZoomIn);
-
-                    let (track_rect, response) =
-                        ui.allocate_exact_size(Vec2::new(28.0, 110.0), Sense::click_and_drag());
-                    let slider_rect = track_rect.shrink2(Vec2::new(10.0, 5.0));
-                    ui.painter()
-                        .rect_filled(slider_rect, CornerRadius::same(4), BG_VOID);
-                    let ratio = zoom_to_slider_ratio(state.zoom, state.min_zoom, state.max_zoom);
-                    let thumb_y = slider_rect.bottom() - slider_rect.height() * ratio;
-                    let active_rect = Rect::from_min_max(
-                        Pos2::new(slider_rect.left(), thumb_y),
-                        slider_rect.right_bottom(),
-                    );
-                    ui.painter()
-                        .rect_filled(active_rect, CornerRadius::same(4), GOLD_MUTED);
-                    ui.painter().circle_filled(
-                        Pos2::new(slider_rect.center().x, thumb_y),
-                        6.0,
-                        BG_VOID,
-                    );
-                    ui.painter().circle_filled(
-                        Pos2::new(slider_rect.center().x, thumb_y),
-                        4.2,
-                        GOLD_BRIGHT,
-                    );
-                    if response.hovered() || response.dragged() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if response.clicked() || response.dragged() {
-                        if let Some(position) = response.interact_pointer_pos() {
-                            let new_ratio = ((slider_rect.bottom() - position.y)
-                                / slider_rect.height().max(1.0))
-                            .clamp(0.0, 1.0);
-                            push_action_if_clicked(
-                                &mut actions,
-                                true,
-                                OverlayAction::SetZoom(slider_ratio_to_zoom(
-                                    new_ratio,
-                                    state.min_zoom,
-                                    state.max_zoom,
-                                )),
-                            );
-                        }
-                    }
-                    track_response(&response, pointer, &mut pointer_over_overlay);
-
-                    for (icon, tooltip, action) in [
-                        (VectorIcon::Minus, "Thu nhỏ (-)", OverlayAction::ZoomOut),
-                        (VectorIcon::Fit, "Toàn bản đồ (Home)", OverlayAction::FitMap),
-                    ] {
-                        let response = icon_button(ui, icon, false, true, tooltip);
-                        track_response(&response, pointer, &mut pointer_over_overlay);
-                        push_action_if_clicked(&mut actions, response.clicked(), action);
-                    }
-                });
-            });
-
-            theme::genshin_hud_frame().show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    let pinned_tooltip = format!(
-                        "Hiện/Ẩn điểm đã ghim ({}) [P]",
-                        state.pinned_markers_count
-                    );
-                    let layer_buttons = [
-                        (
-                            VectorIcon::Pin,
-                            state.show_markers,
-                            true,
-                            "Hiện/Ẩn điểm đánh dấu [H]",
-                            OverlayAction::ToggleMarkers,
-                        ),
-                        (
-                            VectorIcon::Underground,
-                            state.show_underground,
-                            true,
-                            "Tầng ngầm [U]",
-                            OverlayAction::ToggleUnderground,
-                        ),
-                        (
-                            VectorIcon::Labels,
-                            state.show_anchors,
-                            true,
-                            "Tên khu vực [K]",
-                            OverlayAction::ToggleAnchors,
-                        ),
-                        (
-                            VectorIcon::PinnedFilter,
-                            state.show_pinned_markers,
-                            true,
-                            pinned_tooltip.as_str(),
-                            OverlayAction::TogglePinnedMarkers,
-                        ),
-                        (
-                            VectorIcon::Crosshair,
-                            false,
-                            state.player_pos.is_some(),
-                            "Tới vị trí nhân vật",
-                            OverlayAction::FocusPlayer,
-                        ),
-                        (
-                            VectorIcon::LiveRadar,
-                            state.is_live,
-                            state.locator_ready,
-                            "Theo dõi Live [L]",
-                            OverlayAction::ToggleLive,
-                        ),
-                        (
-                            VectorIcon::Bubble,
-                            false,
-                            true,
-                            "Chế độ bong bóng [B]",
-                            OverlayAction::EnterBubble,
-                        ),
-                    ];
-                    for (index, (icon, active, enabled, tooltip, action)) in
-                        layer_buttons.into_iter().enumerate()
-                    {
-                        if index == 4 {
-                            let (line_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(30.0, 8.0), Sense::hover());
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(line_rect.left() + 3.0, line_rect.center().y),
-                                    Pos2::new(line_rect.right() - 3.0, line_rect.center().y),
-                                ],
-                                Stroke::new(1.0, GOLD_MUTED),
-                            );
-                        }
-                        let response = icon_button(ui, icon, active, enabled, tooltip);
-                        track_response(&response, pointer, &mut pointer_over_overlay);
-                        push_action_if_clicked(&mut actions, response.clicked(), action);
-                    }
-                });
             });
         });
-    track_response(&dock.response, pointer, &mut pointer_over_overlay);
+    track_response(&sw_area.response, pointer, &mut pointer_over_overlay);
 
-    if state.show_underground {
-        let max_d = state.max_underground_depth.clamp(1, 6);
-        let depth_hud = egui::Area::new(egui::Id::unique("genshin_underground_depth_hud"))
-            .order(egui::Order::Foreground)
-            .pivot(Align2::RIGHT_CENTER)
-            .fixed_pos(Pos2::new(canvas.right() - 70.0, canvas.center().y))
+    // Altitude Popover Menu
+    if *state.altitude_menu_open {
+        let menu_x = (alt_btn_rect.right() + 10.0).min(canvas.right() - 230.0);
+        let menu_y = (alt_btn_rect.top() - 60.0).max(canvas.top() + 20.0);
+        let alt_pop = egui::Area::new(egui::Id::unique("hoyolab_altitude_popover"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(Pos2::new(menu_x, menu_y))
             .constrain_to(canvas)
             .show(&ctx, |ui| {
-                theme::genshin_hud_frame().show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("Tầng")
-                                .size(11.0)
-                                .color(GOLD_PRIMARY),
+                egui::Frame::NONE
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .shadow(Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(210.0);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let r_surf = altitude_menu_row(
+                            ui,
+                            "Chỉ ghim trên mặt đất",
+                            !state.show_underground,
                         );
-                        ui.add_space(2.0);
-                        let mut options: Vec<(u8, String)> = Vec::with_capacity(max_d as usize + 1);
-                        options.push((0, "All".to_string()));
-                        for d in 1..=max_d {
-                            options.push((d, format!("B{d}")));
+                        track_response(&r_surf, pointer, &mut pointer_over_overlay);
+                        if r_surf.clicked() {
+                            actions.push(OverlayAction::SetSurfaceMode);
+                            *state.altitude_menu_open = false;
                         }
-                        for (d, lbl) in options {
-                            let active = state.underground_depth == d;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(&lbl).size(11.5).color(if active {
-                                    BG_VOID
-                                } else {
-                                    TEXT_PRIMARY
-                                }),
-                            )
-                            .fill(if active { GOLD_PRIMARY } else { BG_SURFACE })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if active { GOLD_BRIGHT } else { BORDER_SUBTLE },
-                            ))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(36.0, 24.0));
-                            let tooltip = if d == 0 {
-                                "Hiện tất cả tầng ngầm [0]".to_string()
-                            } else {
-                                format!("Chỉ hiện tầng ngầm B{d} [{d}]")
-                            };
-                            let resp = ui.add(btn).on_hover_text(tooltip);
-                            track_response(&resp, pointer, &mut pointer_over_overlay);
-                            push_action_if_clicked(
-                                &mut actions,
-                                resp.clicked(),
-                                OverlayAction::SetUndergroundDepth(d),
+
+                        let r_all_ug = altitude_menu_row(
+                            ui,
+                            "Tầng ngầm — Tất cả tầng",
+                            state.show_underground && state.underground_depth == 0,
+                        );
+                        track_response(&r_all_ug, pointer, &mut pointer_over_overlay);
+                        if r_all_ug.clicked() {
+                            actions.push(OverlayAction::SetUndergroundMode(0));
+                            *state.altitude_menu_open = false;
+                        }
+
+                        let max_d = state.max_underground_depth.clamp(1, 6);
+                        for d in 1..=max_d {
+                            let r_d = altitude_menu_row(
+                                ui,
+                                &format!("Tầng ngầm — B{d}"),
+                                state.show_underground && state.underground_depth == d,
                             );
+                            track_response(&r_d, pointer, &mut pointer_over_overlay);
+                            if r_d.clicked() {
+                                actions.push(OverlayAction::SetUndergroundMode(d));
+                                *state.altitude_menu_open = false;
+                            }
                         }
                     });
-                });
             });
-        track_response(&depth_hud.response, pointer, &mut pointer_over_overlay);
+        track_response(&alt_pop.response, pointer, &mut pointer_over_overlay);
     }
 
-    let info_id = egui::Id::unique("genshin_map_info_hud");
-    let prev_debug = ctx.data_mut(|d| {
-        let prev = d.get_temp::<bool>(info_id.with("prev_debug"));
-        d.insert_temp(info_id.with("prev_debug"), *state.show_debug_hud);
-        prev
-    });
-    let debug_toggled = prev_debug.is_some_and(|prev| prev != *state.show_debug_hud);
-
-    let info = egui::Area::new(info_id)
-        .order(egui::Order::Foreground)
-        .pivot(Align2::LEFT_BOTTOM)
-        .fixed_pos(Pos2::new(canvas.left() + 12.0, canvas.bottom() - 12.0))
-        .constrain_to(canvas)
-        .sizing_pass(debug_toggled)
-        .show(&ctx, |ui| {
-            ui.set_max_width((canvas.width() - 92.0).max(240.0));
-            theme::genshin_hud_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some([x, y]) = state.player_pos {
-                        ui.label(
-                            egui::RichText::new(format!("Vị trí: ({x:.0}, {y:.0})"))
-                                .color(STATUS_LIVE_FG),
-                        );
-                    } else {
+    // -----------------------------------------------------------------------
+    // 4. Optional Compact Debug HUD (Bottom-Center, only when toggled on)
+    // -----------------------------------------------------------------------
+    if *state.show_debug_hud {
+        let dbg_id = egui::Id::unique("hoyolab_debug_hud");
+        let dbg_area = egui::Area::new(dbg_id)
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(Pos2::new(canvas.center().x, canvas.bottom() - 12.0))
+            .constrain_to(canvas)
+            .show(&ctx, |ui| {
+                ui.set_max_width((canvas.width() - 140.0).max(240.0));
+                theme::genshin_hud_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some([x, y]) = state.player_pos {
+                            ui.label(
+                                egui::RichText::new(format!("Vị trí: ({x:.0}, {y:.0})"))
+                                    .size(11.5)
+                                    .color(STATUS_LIVE_FG),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Tâm: ({:.0}, {:.0})",
+                                    state.center[0], state.center[1]
+                                ))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
+                        ui.label(egui::RichText::new("·").color(GOLD_MUTED));
                         ui.label(
                             egui::RichText::new(format!(
-                                "Tâm: ({:.0}, {:.0})",
-                                state.center[0], state.center[1]
+                                "{}/{} điểm",
+                                state.visible_markers, state.total_markers
                             ))
-                            .color(TEXT_SECONDARY),
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
                         );
-                    }
-                    ui.label(egui::RichText::new("·").color(GOLD_MUTED));
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}/{} điểm",
-                            state.visible_markers, state.total_markers
-                        ))
-                        .color(TEXT_PRIMARY),
-                    );
-                    let depth_badge = if state.show_underground {
-                        format!("Ngầm: {}", underground_depth_label(state.underground_depth))
-                    } else {
-                        "Mặt đất".to_string()
-                    };
-                    ui.label(
-                        egui::RichText::new(depth_badge).color(if state.show_underground {
-                            ANEMO_ACCENT
-                        } else {
-                            TEXT_SECONDARY
-                        }),
-                    );
-                    let response =
-                        icon_button(ui, VectorIcon::Info, *state.show_debug_hud, true, "Chi tiết kỹ thuật & phím tắt");
-                    track_response(&response, pointer, &mut pointer_over_overlay);
-                    push_action_if_clicked(
-                        &mut actions,
-                        response.clicked(),
-                        OverlayAction::ToggleDebugHud,
-                    );
-                });
-                if *state.show_debug_hud {
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "zoom {:.2} | tile_z {} [{}..{}] | drawn {} | missing {} | cache {} | pending {} | scan {:.1} Hz",
-                            state.zoom,
-                            state.tile_z,
-                            state.tile_min_z,
-                            state.tile_max_z,
-                            state.drawn_tiles,
-                            state.missing_tiles,
-                            state.cached_tiles,
-                            state.pending_tiles,
-                            state.scan_hz
-                        ))
-                        .small()
-                        .color(TEXT_SECONDARY),
-                    );
-                    ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(
-                                "Phím tắt: H:điểm  P:đã ghim  U:tầng ngầm  K:tên vùng  L:live  F:bám cam  B:bong bóng  R:tải lại  Home:vừa khung  Ctrl+V:ảnh",
-                            )
-                            .small()
-                            .color(TEXT_MUTED),
+                            egui::RichText::new(format!(
+                                "z={:.2} (t{}) | drawn {} | cache {}",
+                                state.zoom, state.tile_z, state.drawn_tiles, state.cached_tiles
+                            ))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
                         );
                         let log_btn = ui
                             .add(
@@ -519,14 +820,309 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
                                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                                 .corner_radius(CornerRadius::same(4)),
                             )
-                            .on_hover_text("Mở thư mục lưu log lỗi (%USERPROFILE%\\.cache\\teyvat_map\\logs)");
+                            .on_hover_text("Mở thư mục lưu log lỗi");
                         track_response(&log_btn, pointer, &mut pointer_over_overlay);
-                        push_action_if_clicked(&mut actions, log_btn.clicked(), OverlayAction::OpenLogFolder);
+                        push_action_if_clicked(
+                            &mut actions,
+                            log_btn.clicked(),
+                            OverlayAction::OpenLogFolder,
+                        );
                     });
+                });
+            });
+        track_response(&dbg_area.response, pointer, &mut pointer_over_overlay);
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Centered "Thiết Lập" Modal
+    // -----------------------------------------------------------------------
+    if *state.settings_modal_open {
+        let mut close_modal = false;
+        let modal = egui::Area::new(egui::Id::unique("hoyolab_settings_modal"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(canvas.min)
+            .show(&ctx, |ui| {
+                let (bg_r, bg_resp) = ui.allocate_exact_size(canvas.size(), Sense::click());
+                pointer_over_overlay = true;
+                ui.painter().rect_filled(
+                    bg_r,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                );
+                let card_w = (canvas.width() - 40.0).clamp(280.0, 430.0);
+                let card_pos = Pos2::new(
+                    canvas.center().x - card_w * 0.5,
+                    (canvas.center().y - 210.0).max(canvas.top() + 20.0),
+                );
+                let mut clicked_inside = false;
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                        card_pos,
+                        Vec2::new(card_w, canvas.height() - 40.0),
+                    )),
+                    |ui| {
+                        let card_resp = egui::Frame::NONE
+                            .fill(BG_PANEL)
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(18, 16))
+                            .shadow(Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_black_alpha(160),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 36.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Thiết Lập")
+                                            .font(theme::serif_font(17.5))
+                                            .color(GOLD_BRIGHT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if modal_close_button(ui).clicked() {
+                                                close_modal = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(12.0);
+
+                                let rows: [(&str, &str, bool, OverlayAction); 5] = [
+                                    (
+                                        "Ẩn Ghim Đã Đánh Dấu",
+                                        "Sau khi mở, ghim đã đánh dấu trên màn hình sẽ bị ẩn",
+                                        !state.show_pinned_markers,
+                                        OverlayAction::TogglePinnedMarkers,
+                                    ),
+                                    (
+                                        "Hiển Thị Điểm Đánh Dấu [H]",
+                                        "Bật hoặc tắt toàn bộ ghim tài nguyên trên bản đồ",
+                                        state.show_markers,
+                                        OverlayAction::ToggleMarkers,
+                                    ),
+                                    (
+                                        "Hiển Thị Tên Khu Vực [K]",
+                                        "Hiển thị nhãn tên các khu vực và tiểu vùng trên bản đồ",
+                                        state.show_anchors,
+                                        OverlayAction::ToggleAnchors,
+                                    ),
+                                    (
+                                        "Tự Ẩn Về Bong Bóng Nổi",
+                                        "Tự thu gọn thành bong bóng nổi khi chuyển sang cửa sổ game",
+                                        state.auto_bubble_enabled,
+                                        OverlayAction::ToggleAutoBubble,
+                                    ),
+                                    (
+                                        "Chi Tiết Kỹ Thuật (Debug HUD)",
+                                        "Hiển thị thông số tọa độ, zoom, tile cache và nút Mở log",
+                                        *state.show_debug_hud,
+                                        OverlayAction::ToggleDebugHud,
+                                    ),
+                                ];
+
+                                for (title, desc, is_on, act) in rows {
+                                    if setting_toggle_card(ui, title, desc, is_on) {
+                                        actions.push(act);
+                                    }
+                                    ui.add_space(8.0);
+                                }
+                            })
+                            .response;
+                        clicked_inside =
+                            pointer.is_some_and(|p| card_resp.rect.contains(p));
+                    },
+                );
+                if bg_resp.clicked() && !clicked_inside {
+                    close_modal = true;
                 }
             });
-        });
-    track_response(&info.response, pointer, &mut pointer_over_overlay);
+        let _ = modal;
+        if close_modal {
+            *state.settings_modal_open = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Centered "Đồng Bộ HoYoMap" Modal
+    // -----------------------------------------------------------------------
+    if *state.hoyomap_modal_open {
+        let mut close_modal = false;
+        let modal = egui::Area::new(egui::Id::unique("hoyolab_hoyomap_modal"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(canvas.min)
+            .show(&ctx, |ui| {
+                let (bg_r, bg_resp) = ui.allocate_exact_size(canvas.size(), Sense::click());
+                pointer_over_overlay = true;
+                ui.painter().rect_filled(
+                    bg_r,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                );
+                let card_w = (canvas.width() - 40.0).clamp(280.0, 430.0);
+                let card_pos = Pos2::new(
+                    canvas.center().x - card_w * 0.5,
+                    (canvas.center().y - 170.0).max(canvas.top() + 20.0),
+                );
+                let mut clicked_inside = false;
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                        card_pos,
+                        Vec2::new(card_w, canvas.height() - 40.0),
+                    )),
+                    |ui| {
+                        let card_resp = egui::Frame::NONE
+                            .fill(BG_PANEL)
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(18, 16))
+                            .shadow(Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_black_alpha(160),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 36.0);
+                                ui.horizontal(|ui| {
+                                    if let Some(tex) = &state.ui_assets.guest_avatar {
+                                        let (av_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(28.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            av_r,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new("Đồng Bộ HoYoMap")
+                                            .font(theme::serif_font(17.0))
+                                            .color(GOLD_BRIGHT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if modal_close_button(ui).clicked() {
+                                                close_modal = true;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(10.0);
+                                if let Some(err) = state.hoyomap_error_text {
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .size(12.0)
+                                            .color(STATUS_ERR_FG),
+                                    );
+                                } else if !state.hoyomap_status_text.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(state.hoyomap_status_text)
+                                            .size(12.0)
+                                            .color(if state.hoyomap_has_cookie {
+                                                STATUS_LIVE_FG
+                                            } else {
+                                                TEXT_SECONDARY
+                                            }),
+                                    );
+                                }
+
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(BG_SURFACE)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Dán Cookie hoặc 'Copy as cURL' từ F12 HoYoMap:",
+                                            )
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(state.hoyomap_cookie_input)
+                                                .password(true)
+                                                .hint_text("Cookie: ltuid_v2=... hoặc curl '...'")
+                                                .desired_width(ui.available_width())
+                                                .text_color(TEXT_PRIMARY),
+                                        );
+                                    });
+
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    let btn_w = ((ui.available_width() - 8.0) * 0.5).max(110.0);
+                                    if theme::draw_hoyolab_primary_cta(
+                                        ui,
+                                        if state.hoyomap_sync_busy {
+                                            "Đang sync..."
+                                        } else {
+                                            "Lưu & Sync"
+                                        },
+                                        None,
+                                        false,
+                                        Vec2::new(btn_w, 36.0),
+                                        !state.hoyomap_sync_busy,
+                                        state.ui_assets.pop_bg_texture.as_ref(),
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(OverlayAction::SaveHoyomapCookieAndSync);
+                                    }
+                                    if state.hoyomap_has_cookie
+                                        && theme::draw_hoyolab_outline_cta(
+                                            ui,
+                                            "Sync HoYoMap",
+                                            Vec2::new(btn_w, 36.0),
+                                            !state.hoyomap_sync_busy,
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(OverlayAction::SyncHoyomap);
+                                    }
+                                });
+                                if state.hoyomap_has_cookie {
+                                    ui.add_space(8.0);
+                                    if theme::draw_hoyolab_outline_cta(
+                                        ui,
+                                        "Xóa Cookie",
+                                        Vec2::new(ui.available_width(), 32.0),
+                                        !state.hoyomap_sync_busy,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(OverlayAction::ClearHoyomapCookie);
+                                    }
+                                }
+                            })
+                            .response;
+                        clicked_inside =
+                            pointer.is_some_and(|p| card_resp.rect.contains(p));
+                    },
+                );
+                if bg_resp.clicked() && !clicked_inside {
+                    close_modal = true;
+                }
+            });
+        let _ = modal;
+        if close_modal {
+            *state.hoyomap_modal_open = false;
+        }
+    }
 
     OverlayOutput {
         actions,
@@ -534,6 +1130,153 @@ pub fn draw_map_overlays(ui: &mut egui::Ui, state: &mut MapOverlayState<'_>) -> 
     }
 }
 
+fn zoom_circle_button(ui: &mut egui::Ui, icon: VectorIcon, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    ui.painter().circle_filled(
+        rect.center(),
+        10.5,
+        Color32::from_rgba_unmultiplied(44, 50, 61, if hov { 230 } else { 175 }),
+    );
+    ui.painter().circle_stroke(
+        rect.center(),
+        10.5,
+        Stroke::new(
+            1.1,
+            if hov {
+                GOLD_BRIGHT
+            } else {
+                Color32::from_rgba_unmultiplied(244, 239, 232, 180)
+            },
+        ),
+    );
+    theme::draw_vector_icon(
+        ui.painter(),
+        rect.center(),
+        11.0,
+        icon,
+        if hov { GOLD_BRIGHT } else { PARCHMENT_CREAM },
+    );
+    resp.on_hover_text(tooltip)
+}
+
+fn popover_menu_row(ui: &mut egui::Ui, label: &str, checked: Option<bool>) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), BG_SURFACE_HOVER);
+    }
+    let text_col = if checked == Some(true) || hov {
+        GOLD_BRIGHT
+    } else {
+        TEXT_PRIMARY
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_col,
+    );
+    if checked == Some(true) {
+        theme::draw_vector_icon(
+            ui.painter(),
+            Pos2::new(rect.right() - 14.0, rect.center().y),
+            12.0,
+            VectorIcon::Check,
+            GOLD_BRIGHT,
+        );
+    }
+    resp
+}
+
+fn altitude_menu_row(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), BG_SURFACE_ACTIVE);
+    } else if hov {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), BG_SURFACE_HOVER);
+    }
+    theme::draw_vector_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        13.0,
+        VectorIcon::Layers,
+        if active { GOLD_BRIGHT } else { TEXT_SECONDARY },
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        if active { GOLD_BRIGHT } else { TEXT_PRIMARY },
+    );
+    resp
+}
+
+fn modal_close_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), BG_SURFACE_HOVER);
+    }
+    theme::draw_vector_icon(
+        ui.painter(),
+        rect.center(),
+        14.0,
+        VectorIcon::Close,
+        if hov { GOLD_BRIGHT } else { GOLD_PRIMARY },
+    );
+    resp.on_hover_text("Đóng [Esc]")
+}
+
+fn setting_toggle_card(ui: &mut egui::Ui, title: &str, desc: &str, is_on: bool) -> bool {
+    let mut toggled = false;
+    egui::Frame::NONE
+        .fill(BG_SURFACE)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text_w = (ui.available_width() - 68.0).max(120.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(text_w);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .strong()
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(egui::RichText::new(desc).size(11.5).color(TEXT_MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::draw_hoyolab_toggle_switch(ui, is_on, true, Vec2::new(56.0, 28.0))
+                        .clicked()
+                    {
+                        toggled = true;
+                    }
+                });
+            });
+        });
+    toggled
+}
+
+#[allow(dead_code)]
 pub struct MarkerTooltipInfo<'a> {
     pub name: &'a str,
     pub region_name: &'a str,
@@ -578,15 +1321,15 @@ pub fn draw_genshin_tooltip(
     anchor_pos: Pos2,
     info: &MarkerTooltipInfo<'_>,
 ) {
-    let width = 330.0;
-    let inner_width = width - 32.0;
+    let width = 320.0;
+    let inner_width = width - 28.0;
     let name_galley = painter.layout(
         info.name.to_owned(),
         theme::serif_font(14.5),
         GOLD_BRIGHT,
         inner_width - 42.0,
     );
-    let header_height = name_galley.size().y.max(30.0);
+    let header_height = name_galley.size().y.max(28.0);
     let mut body_rows = vec![
         painter.layout(
             format!("Khu vực: {}", info.region_name),
@@ -614,18 +1357,12 @@ pub fn draw_genshin_tooltip(
             inner_width,
         ));
     }
-    body_rows.push(painter.layout(
-        format!("ID: {}  ·  Nhãn: {}", info.marker_id, info.label_id),
-        FontId::proportional(11.0),
-        TEXT_MUTED,
-        inner_width,
-    ));
 
     let body_height: f32 = body_rows
         .iter()
         .map(|row| row.size().y.max(16.0) + 3.0)
         .sum();
-    let size = Vec2::new(width, 20.0 + header_height + 14.0 + body_height + 10.0);
+    let size = Vec2::new(width, 20.0 + header_height + 12.0 + body_height + 10.0);
     let rect = clamp_tooltip_rect(anchor_pos, size, canvas_rect);
 
     painter.add(Shape::rect_filled(
@@ -636,36 +1373,26 @@ pub fn draw_genshin_tooltip(
     painter.rect(
         rect,
         CornerRadius::same(10),
-        BG_PANEL_HUD,
-        Stroke::new(1.3, GOLD_PRIMARY),
+        BG_SURFACE,
+        Stroke::new(1.1, GOLD_PRIMARY),
         StrokeKind::Inside,
     );
-    theme::draw_corner_ornaments(painter, rect, GOLD_MUTED);
 
     let mut x = rect.left() + 14.0;
     let header_y = rect.top() + 10.0;
     if let Some(texture) = info.icon {
         let medallion = Rect::from_min_size(
             Pos2::new(x, header_y),
-            Vec2::splat(30.0).min(Vec2::new(rect.width() - 20.0, header_height)),
+            Vec2::splat(28.0).min(Vec2::new(rect.width() - 20.0, header_height)),
         );
-        painter.circle_filled(
-            medallion.center(),
-            medallion.width().min(medallion.height()) * 0.5 + 2.0,
-            GOLD_MUTED,
-        );
-        painter.circle_filled(
-            medallion.center(),
-            medallion.width().min(medallion.height()) * 0.5,
-            BG_SURFACE,
-        );
+        painter.circle_filled(medallion.center(), 14.0, BG_RAIL);
         painter.image(
             texture.id(),
             medallion.shrink(2.0),
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
-        x += 42.0;
+        x += 38.0;
     }
     painter.galley(
         Pos2::new(x, header_y + (header_height - name_galley.size().y) * 0.5),
@@ -673,20 +1400,20 @@ pub fn draw_genshin_tooltip(
         GOLD_BRIGHT,
     );
 
-    let divider_y = header_y + header_height + 7.0;
+    let divider_y = header_y + header_height + 6.0;
     painter.line_segment(
         [
             Pos2::new(rect.left() + 12.0, divider_y),
             Pos2::new(rect.right() - 12.0, divider_y),
         ],
-        Stroke::new(0.8, GOLD_MUTED),
+        Stroke::new(0.8, BORDER_SUBTLE),
     );
 
-    let mut y = divider_y + 7.0;
+    let mut y = divider_y + 6.0;
     let row_colors = if info.underground {
-        vec![TEXT_PRIMARY, TEXT_SECONDARY, ANEMO_ACCENT, TEXT_MUTED]
+        vec![TEXT_PRIMARY, TEXT_SECONDARY, ANEMO_ACCENT]
     } else {
-        vec![TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED]
+        vec![TEXT_PRIMARY, TEXT_SECONDARY]
     };
     for (row, color) in body_rows.into_iter().zip(row_colors) {
         painter.galley(Pos2::new(rect.left() + 14.0, y), row.clone(), color);
@@ -694,6 +1421,7 @@ pub fn draw_genshin_tooltip(
     }
 }
 
+#[allow(dead_code)]
 pub struct MarkerDetailState<'a> {
     pub canvas_rect: Rect,
     pub anchor_pos: Pos2,
@@ -733,12 +1461,12 @@ pub struct MarkerPopupOutput {
 
 fn draw_popup_pill(ui: &mut egui::Ui, text: &str, text_color: Color32, border_color: Color32) {
     egui::Frame::NONE
-        .fill(BG_VOID)
+        .fill(BG_RAIL)
         .stroke(Stroke::new(1.0, border_color))
         .corner_radius(CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.5).color(text_color));
+            ui.label(egui::RichText::new(text).size(11.0).color(text_color));
         });
 }
 
@@ -752,7 +1480,7 @@ pub fn draw_marker_detail_popup(
     let mut pointer_over_popup = false;
 
     let canvas = state.canvas_rect;
-    let card_width = (canvas.width() - 28.0).clamp(240.0, 364.0);
+    let card_width = (canvas.width() - 28.0).clamp(240.0, 388.0);
     let safe_bounds = Rect::from_min_max(
         Pos2::new(canvas.left() + 8.0, canvas.top() + 8.0),
         Pos2::new(
@@ -762,7 +1490,7 @@ pub fn draw_marker_detail_popup(
     )
     .intersect(canvas);
     let initial_pos =
-        clamp_tooltip_rect(state.anchor_pos, Vec2::new(card_width, 320.0), safe_bounds).min;
+        clamp_tooltip_rect(state.anchor_pos, Vec2::new(card_width, 330.0), safe_bounds).min;
 
     let area = egui::Area::new(egui::Id::unique("marker_detail_popup").with(state.marker_id))
         .order(egui::Order::Foreground)
@@ -772,29 +1500,28 @@ pub fn draw_marker_detail_popup(
         .show(&ctx, |ui| {
             ui.set_width(card_width);
             let frame = egui::Frame::NONE
-                .fill(BG_PANEL_HUD)
-                .stroke(Stroke::new(1.2, GOLD_MUTED))
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                ))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(14, 12))
-                .shadow(egui::Shadow {
+                .inner_margin(Margin::symmetric(16, 14))
+                .shadow(Shadow {
                     offset: [0, 6],
-                    blur: 18,
+                    blur: 20,
                     spread: 0,
-                    color: Color32::from_black_alpha(140),
+                    color: Color32::from_black_alpha(150),
                 });
 
             frame.show(ui, |ui| {
-                // Header: icon + title + close X
+                // Header: title + gold close X
                 ui.horizontal(|ui| {
                     if let Some(tex) = state.icon {
-                        let (m_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(m_rect.center(), 13.0, BG_VOID);
-                        ui.painter()
-                            .circle_stroke(m_rect.center(), 12.5, Stroke::new(1.0, GOLD_MUTED));
+                        let (m_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                         ui.painter().image(
                             tex.id(),
-                            m_rect.shrink(3.0),
+                            m_rect,
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
@@ -802,41 +1529,21 @@ pub fn draw_marker_detail_popup(
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(state.name)
-                                .font(theme::serif_font(16.0))
-                                .color(GOLD_BRIGHT),
+                                .font(theme::serif_font(16.5))
+                                .color(GOLD_PRIMARY),
                         )
                         .wrap(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (x_rect, x_resp) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        let x_hov = x_resp.hovered();
-                        if x_hov {
-                            ctx.set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(
-                                x_rect,
-                                CornerRadius::same(6),
-                                BG_SURFACE_HOVER,
-                            );
-                        }
-                        theme::draw_vector_icon(
-                            ui.painter(),
-                            x_rect.center(),
-                            15.0,
-                            VectorIcon::Close,
-                            if x_hov { GOLD_BRIGHT } else { GOLD_PRIMARY },
-                        );
+                        let x_resp = modal_close_button(ui);
                         if x_resp.clicked() {
                             actions.push(MarkerPopupAction::Close);
                         }
-                        let x_resp = x_resp.on_hover_text("Đóng [Esc]");
                         track_response(&x_resp, pointer, &mut pointer_over_popup);
                     });
                 });
 
                 ui.add_space(6.0);
-
-                // Metadata badges row (elevation, region, underground, pinned)
                 let eff_elev = state
                     .info
                     .and_then(|i| i.elevation)
@@ -844,10 +1551,10 @@ pub fn draw_marker_detail_popup(
                     .and_then(elevation_label);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    draw_popup_pill(ui, state.region_name, TEXT_SECONDARY, BORDER_SUBTLE);
                     if let Some(elev_txt) = eff_elev {
                         draw_popup_pill(ui, elev_txt, TEXT_PRIMARY, BORDER_SUBTLE);
                     }
-                    draw_popup_pill(ui, state.region_name, TEXT_SECONDARY, BORDER_SUBTLE);
                     if state.underground {
                         let ug_txt = match state.floor_id {
                             Some(f) if !f.is_empty() => format!("Tầng ngầm · {f}"),
@@ -860,17 +1567,14 @@ pub fn draw_marker_detail_popup(
                     }
                 });
 
-                let inner_width = (card_width - 28.0).max(160.0);
+                let inner_width = (card_width - 32.0).max(160.0);
 
-                // Image section: shown while info is loading OR when info.img_url is non-empty.
-                // When info has loaded and img_url is empty, omit the image block entirely.
                 if state.info_loading {
                     ui.add_space(8.0);
                     egui::Frame::NONE
-                        .fill(BG_VOID)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .fill(BG_RAIL)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 16))
+                        .inner_margin(Margin::symmetric(12, 16))
                         .show(ui, |ui| {
                             ui.set_width(inner_width - 24.0);
                             ui.centered_and_justified(|ui| {
@@ -903,7 +1607,8 @@ pub fn draw_marker_detail_popup(
                             );
                             let target_rect =
                                 Rect::from_center_size(img_rect.center(), Vec2::new(disp_w, disp_h));
-                            ui.painter().rect_filled(img_rect, CornerRadius::same(8), BG_VOID);
+                            ui.painter()
+                                .rect_filled(img_rect, CornerRadius::same(8), BG_RAIL);
                             ui.painter().image(
                                 tex.id(),
                                 target_rect,
@@ -911,17 +1616,14 @@ pub fn draw_marker_detail_popup(
                                 Color32::WHITE,
                             );
                             let hovered = img_resp.hovered();
-                            ui.painter().rect_stroke(
-                                img_rect,
-                                CornerRadius::same(8),
-                                Stroke::new(
-                                    if hovered { 1.4 } else { 1.0 },
-                                    if hovered { GOLD_BRIGHT } else { BORDER_SUBTLE },
-                                ),
-                                StrokeKind::Inside,
-                            );
                             if hovered {
                                 ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_stroke(
+                                    img_rect,
+                                    CornerRadius::same(8),
+                                    Stroke::new(1.3, GOLD_BRIGHT),
+                                    StrokeKind::Inside,
+                                );
                             }
                             if img_resp.clicked() {
                                 actions.push(MarkerPopupAction::OpenImageLightbox);
@@ -930,8 +1632,7 @@ pub fn draw_marker_detail_popup(
                             track_response(&img_resp, pointer, &mut pointer_over_popup);
                         } else if state.image_loading {
                             egui::Frame::NONE
-                                .fill(BG_VOID)
-                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .fill(BG_RAIL)
                                 .corner_radius(CornerRadius::same(8))
                                 .show(ui, |ui| {
                                     let (r, _) = ui.allocate_exact_size(
@@ -948,10 +1649,9 @@ pub fn draw_marker_detail_popup(
                                 });
                         } else if let Some(err) = state.image_error {
                             egui::Frame::NONE
-                                .fill(BG_VOID)
-                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .fill(BG_RAIL)
                                 .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
@@ -959,12 +1659,11 @@ pub fn draw_marker_detail_popup(
                                                 .size(11.5)
                                                 .color(STATUS_ERR_FG),
                                         );
-                                        if theme::genshin_pill_button(
+                                        if theme::draw_hoyolab_outline_cta(
                                             ui,
                                             "Thử lại",
-                                            false,
-                                            false,
-                                            Vec2::new(64.0, 24.0),
+                                            Vec2::new(68.0, 26.0),
+                                            true,
                                         )
                                         .clicked()
                                         {
@@ -985,7 +1684,7 @@ pub fn draw_marker_detail_popup(
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&info.content)
-                                            .size(12.5)
+                                            .size(13.0)
                                             .color(TEXT_PRIMARY),
                                     )
                                     .wrap(),
@@ -995,10 +1694,9 @@ pub fn draw_marker_detail_popup(
                 } else if let Some(err) = state.info_error {
                     ui.add_space(8.0);
                     egui::Frame::NONE
-                        .fill(BG_VOID)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .fill(BG_RAIL)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1006,12 +1704,11 @@ pub fn draw_marker_detail_popup(
                                         .size(11.5)
                                         .color(STATUS_ERR_FG),
                                 );
-                                if theme::genshin_pill_button(
+                                if theme::draw_hoyolab_outline_cta(
                                     ui,
                                     "Thử lại",
-                                    false,
-                                    false,
-                                    Vec2::new(64.0, 24.0),
+                                    Vec2::new(68.0, 26.0),
+                                    true,
                                 )
                                 .clicked()
                                 {
@@ -1030,18 +1727,10 @@ pub fn draw_marker_detail_popup(
                                 info.last_update_time
                             ))
                             .size(11.5)
-                            .color(TEXT_SECONDARY),
+                            .color(TEXT_MUTED),
                         );
                     }
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "ID: {}  ·  Nhãn: {}  ·  ({:.0}, {:.0})",
-                        state.marker_id, state.label_id, state.x, state.y
-                    ))
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-                );
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1058,28 +1747,54 @@ pub fn draw_marker_detail_popup(
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let pin_btn = if state.is_pinned {
-                            theme::genshin_pill_button(
+                            theme::draw_hoyolab_outline_cta(
                                 ui,
                                 "Đã ghim",
-                                true,
-                                false,
                                 Vec2::new(124.0, 34.0),
+                                true,
                             )
-                            .on_hover_text("Click để bỏ ghim (hiện rõ lại như bình thường)")
+                            .on_hover_text("Click để bỏ ghim")
                         } else {
-                            theme::genshin_pill_button(
+                            theme::draw_hoyolab_primary_cta(
                                 ui,
                                 "Ghim",
-                                false,
+                                None,
                                 true,
                                 Vec2::new(124.0, 34.0),
+                                true,
+                                None,
                             )
                             .on_hover_text("Ghim đánh dấu điểm này (hiển thị mờ trên bản đồ)")
                         };
                         track_response(&pin_btn, pointer, &mut pointer_over_popup);
                         if pin_btn.clicked() {
                             actions.push(MarkerPopupAction::TogglePin);
+                        }
+
+                        if state.image_texture.is_some() {
+                            let zoom_btn = theme::draw_hoyolab_outline_cta(
+                                ui,
+                                "Phóng to",
+                                Vec2::new(104.0, 34.0),
+                                true,
+                            );
+                            track_response(&zoom_btn, pointer, &mut pointer_over_popup);
+                            if zoom_btn.clicked() {
+                                actions.push(MarkerPopupAction::OpenImageLightbox);
+                            }
+                        } else {
+                            let close_btn = theme::draw_hoyolab_outline_cta(
+                                ui,
+                                "Đóng",
+                                Vec2::new(96.0, 34.0),
+                                true,
+                            );
+                            track_response(&close_btn, pointer, &mut pointer_over_popup);
+                            if close_btn.clicked() {
+                                actions.push(MarkerPopupAction::Close);
+                            }
                         }
                     });
                 });
@@ -1134,8 +1849,10 @@ pub fn draw_point_image_lightbox(
                 disp_h = max_h;
                 disp_w = (disp_h * aspect).min(max_w);
             }
-            let img_rect =
-                Rect::from_center_size(canvas_rect.center() - Vec2::new(0.0, 12.0), Vec2::new(disp_w, disp_h));
+            let img_rect = Rect::from_center_size(
+                canvas_rect.center() - Vec2::new(0.0, 12.0),
+                Vec2::new(disp_w, disp_h),
+            );
             ui.painter().rect_filled(
                 img_rect.expand(6.0),
                 CornerRadius::same(10),
@@ -1172,7 +1889,8 @@ pub fn draw_point_image_lightbox(
             );
 
             let open_resp = ui.interact(open_rect, egui::Id::unique("lb_open_url"), Sense::click());
-            let close_resp = ui.interact(close_rect, egui::Id::unique("lb_close_btn"), Sense::click());
+            let close_resp =
+                ui.interact(close_rect, egui::Id::unique("lb_close_btn"), Sense::click());
             for (r, label, primary) in [
                 (&open_resp, "Mở ảnh gốc", false),
                 (&close_resp, "Đóng [Esc]", true),
@@ -1183,7 +1901,11 @@ pub fn draw_point_image_lightbox(
                 }
                 let (fill, stroke_col, fg) = if primary {
                     (
-                        if hov { theme::PARCHMENT_HOVER } else { theme::PARCHMENT_BG },
+                        if hov {
+                            theme::PARCHMENT_HOVER
+                        } else {
+                            theme::PARCHMENT_BG
+                        },
                         GOLD_PRIMARY,
                         theme::PARCHMENT_TEXT,
                     )
@@ -1255,28 +1977,25 @@ pub fn paint_genshin_anchor(
     }
     let (font, foreground, halo) = if is_parent {
         (
-            theme::serif_font((width.min(height) * 0.12).clamp(11.0, 28.0)),
-            Color32::from_rgba_unmultiplied(242, 220, 155, 242),
-            Color32::from_rgba_unmultiplied(12, 14, 20, 220),
+            FontId::proportional((width.min(height) * 0.12).clamp(12.0, 26.0)),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+            Color32::from_rgba_unmultiplied(12, 16, 24, 195),
         )
     } else {
         (
-            FontId::proportional((width.min(height) * 0.18).clamp(9.0, 18.0)),
-            Color32::from_rgba_unmultiplied(236, 229, 216, 228),
-            Color32::from_rgba_unmultiplied(12, 14, 20, 220),
+            FontId::proportional((width.min(height) * 0.17).clamp(10.0, 17.0)),
+            Color32::from_rgba_unmultiplied(244, 239, 232, 232),
+            Color32::from_rgba_unmultiplied(12, 16, 24, 195),
         )
     };
     let center = bounds.center();
     let text = a.name.clone();
     for offset in [
-        Vec2::new(-1.5, 0.0),
-        Vec2::new(1.5, 0.0),
-        Vec2::new(0.0, -1.5),
-        Vec2::new(0.0, 1.5),
-        Vec2::new(-1.0, -1.0),
-        Vec2::new(1.0, -1.0),
-        Vec2::new(-1.0, 1.0),
-        Vec2::new(1.0, 1.0),
+        Vec2::new(-1.2, 0.0),
+        Vec2::new(1.2, 0.0),
+        Vec2::new(0.0, -1.2),
+        Vec2::new(0.0, 1.2),
+        Vec2::new(1.0, 1.2),
     ] {
         painter.text(
             center + offset,
@@ -1292,6 +2011,80 @@ pub fn paint_genshin_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestOverlayHarness {
+        debug: bool,
+        sidebar_open: bool,
+        assets: UiAssets,
+        cookie_input: String,
+        altitude_menu_open: bool,
+        more_menu_open: bool,
+        settings_modal_open: bool,
+        hoyomap_modal_open: bool,
+    }
+
+    impl TestOverlayHarness {
+        fn new(debug: bool, sidebar_open: bool) -> Self {
+            Self {
+                debug,
+                sidebar_open,
+                assets: UiAssets::default(),
+                cookie_input: String::new(),
+                altitude_menu_open: false,
+                more_menu_open: false,
+                settings_modal_open: false,
+                hoyomap_modal_open: false,
+            }
+        }
+
+        fn state(&mut self) -> MapOverlayState<'_> {
+            MapOverlayState {
+                canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0)),
+                sidebar_open: self.sidebar_open,
+                sidebar_right_x: if self.sidebar_open { Some(392.0) } else { None },
+                ui_assets: &self.assets,
+                zoom: 2.0,
+                min_zoom: 0.5,
+                max_zoom: 5.0,
+                tile_z: 2,
+                tile_min_z: 0,
+                tile_max_z: 5,
+                drawn_tiles: 12,
+                missing_tiles: 1,
+                cached_tiles: 8,
+                pending_tiles: 2,
+                scan_hz: 4.5,
+                visible_markers: 20,
+                total_markers: 80,
+                show_markers: true,
+                show_underground: false,
+                underground_depth: 1,
+                max_underground_depth: 6,
+                show_anchors: true,
+                show_pinned_markers: true,
+                pinned_markers_count: 3,
+                waypoints_quick_on: false,
+                route_drawer_open: false,
+                locator_drawer_open: false,
+                has_active_route: false,
+                auto_bubble_enabled: false,
+                hoyomap_has_cookie: false,
+                hoyomap_sync_busy: false,
+                hoyomap_status_text: "Chưa gắn Cookie HoYoLAB",
+                hoyomap_error_text: None,
+                hoyomap_cookie_input: &mut self.cookie_input,
+                altitude_menu_open: &mut self.altitude_menu_open,
+                more_menu_open: &mut self.more_menu_open,
+                settings_modal_open: &mut self.settings_modal_open,
+                hoyomap_modal_open: &mut self.hoyomap_modal_open,
+                is_live: false,
+                locator_ready: true,
+                player_pos: Some([10.0, 20.0]),
+                center: [0.0, 0.0],
+                show_debug_hud: &mut self.debug,
+            }
+        }
+    }
 
     fn input_at(position: Pos2, button: Option<bool>) -> egui::RawInput {
         let mut events = vec![egui::Event::PointerMoved(position)];
@@ -1312,48 +2105,18 @@ mod tests {
 
     fn render_frame(
         ctx: &egui::Context,
-        state: &mut MapOverlayState<'_>,
+        harness: &mut TestOverlayHarness,
         position: Pos2,
         button: Option<bool>,
     ) -> (bool, Vec<OverlayAction>) {
         let mut result = None;
-        let _ = ctx.run_ui(input_at(position, button), |ui| {
-            let output = draw_map_overlays(ui, state);
+        let mut full_output = ctx.run_ui(input_at(position, button), |ui| {
+            let mut st = harness.state();
+            let output = draw_map_overlays(ui, &mut st);
             result = Some((output.pointer_over_overlay, output.actions));
         });
+        full_output.textures_delta.clear();
         result.expect("overlay frame should run")
-    }
-
-    fn test_state<'a>(debug: &'a mut bool, sidebar_open: bool) -> MapOverlayState<'a> {
-        MapOverlayState {
-            canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0)),
-            sidebar_open,
-            zoom: 2.0,
-            min_zoom: 0.5,
-            max_zoom: 5.0,
-            tile_z: 2,
-            tile_min_z: 0,
-            tile_max_z: 5,
-            drawn_tiles: 12,
-            missing_tiles: 1,
-            cached_tiles: 8,
-            pending_tiles: 2,
-            scan_hz: 4.5,
-            visible_markers: 20,
-            total_markers: 80,
-            show_markers: true,
-            show_underground: false,
-            underground_depth: 1,
-            max_underground_depth: 6,
-            show_anchors: true,
-            show_pinned_markers: true,
-            pinned_markers_count: 3,
-            is_live: false,
-            locator_ready: true,
-            player_pos: Some([10.0, 20.0]),
-            center: [0.0, 0.0],
-            show_debug_hud: debug,
-        }
     }
 
     #[test]
@@ -1383,8 +2146,7 @@ mod tests {
     #[test]
     fn overlay_tooltip_and_anchor_render_without_panicking() {
         let ctx = egui::Context::default();
-        let mut debug_closed = true;
-        let mut sidebar_closed = test_state(&mut debug_closed, false);
+        let mut harness = TestOverlayHarness::new(true, false);
         let anchor = Anchor {
             id: "1".into(),
             name: "Mondstadt".into(),
@@ -1406,8 +2168,9 @@ mod tests {
             floor_id: Some("B1"),
             icon: None,
         };
-        let output = ctx.run_ui(input_at(Pos2::new(20.0, 30.0), None), |ui| {
-            let _ = draw_map_overlays(ui, &mut sidebar_closed);
+        let mut output = ctx.run_ui(input_at(Pos2::new(20.0, 30.0), None), |ui| {
+            let mut st = harness.state();
+            let _ = draw_map_overlays(ui, &mut st);
             draw_genshin_tooltip(
                 ui.painter(),
                 Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0)),
@@ -1424,21 +2187,44 @@ mod tests {
                 true,
             );
         });
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
     }
 
     #[test]
     fn overlay_hover_tracking_covers_dock_and_info_but_not_empty_canvas() {
         let ctx = egui::Context::default();
-        let mut debug = true;
-        let mut state = test_state(&mut debug, true);
+        let mut harness = TestOverlayHarness::new(true, true);
 
-        let (over_empty, _) = render_frame(&ctx, &mut state, Pos2::new(480.0, 300.0), None);
+        // Warm up 1 frame so egui Area sizes/pivots settle, then test empty canvas & overlays.
+        let _ = render_frame(&ctx, &mut harness, Pos2::new(480.0, 300.0), None);
+        let (over_empty, _) = render_frame(&ctx, &mut harness, Pos2::new(480.0, 300.0), None);
         assert!(!over_empty);
-        let (over_dock, _) = render_frame(&ctx, &mut state, Pos2::new(931.0, 70.0), None);
-        assert!(over_dock);
-        let (over_info, _) = render_frame(&ctx, &mut state, Pos2::new(40.0, 550.0), None);
-        assert!(over_info);
+        // Top-right toolbar at x=902..942, y=18..
+        let (over_toolbar, _) = render_frame(&ctx, &mut harness, Pos2::new(922.0, 115.0), None);
+        assert!(over_toolbar);
+        // Bottom-left switches at x=408, y=500..570
+        let (over_switches, _) = render_frame(&ctx, &mut harness, Pos2::new(430.0, 540.0), None);
+        assert!(over_switches);
+        // Bottom-center debug HUD
+        let (over_debug, _) = render_frame(&ctx, &mut harness, Pos2::new(480.0, 578.0), None);
+        assert!(over_debug);
+    }
+
+    #[test]
+    fn overlay_modals_and_popovers_render_cleanly() {
+        let ctx = egui::Context::default();
+        let mut harness = TestOverlayHarness::new(false, true);
+        harness.altitude_menu_open = true;
+        harness.more_menu_open = true;
+        harness.settings_modal_open = true;
+        let (over_settings, _) = render_frame(&ctx, &mut harness, Pos2::new(480.0, 300.0), None);
+        assert!(over_settings);
+
+        harness.settings_modal_open = false;
+        harness.hoyomap_modal_open = true;
+        let (over_hoyomap, _) = render_frame(&ctx, &mut harness, Pos2::new(480.0, 300.0), None);
+        assert!(over_hoyomap);
     }
 
     #[test]
@@ -1471,7 +2257,7 @@ mod tests {
             parent_id: String::new(),
             children: Vec::new(),
         };
-        let output = ctx.run_ui(input_at(Pos2::ZERO, None), |ui| {
+        let mut output = ctx.run_ui(input_at(Pos2::ZERO, None), |ui| {
             paint_genshin_anchor(
                 ui.painter(),
                 Rect::from_min_size(Pos2::new(100.0, 60.0), Vec2::new(600.0, 400.0)),
@@ -1482,6 +2268,7 @@ mod tests {
                 true,
             );
         });
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
     }
 
@@ -1517,10 +2304,11 @@ mod tests {
             image_error: None,
             image_texture: None,
         };
-        let output = ctx.run_ui(input_at(Pos2::new(10.0, 10.0), None), |ui| {
+        let mut output = ctx.run_ui(input_at(Pos2::new(10.0, 10.0), None), |ui| {
             let out = draw_marker_detail_popup(ui, &state_no_img);
             assert!(out.actions.is_empty());
         });
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
 
         let tex = ctx.load_texture(
@@ -1541,10 +2329,85 @@ mod tests {
             is_pinned: true,
             ..state_no_img
         };
-        let output2 = ctx.run_ui(input_at(Pos2::new(10.0, 10.0), None), |ui| {
+        let mut output2 = ctx.run_ui(input_at(Pos2::new(10.0, 10.0), None), |ui| {
             let _ = draw_marker_detail_popup(ui, &state_with_img);
             let _ = draw_point_image_lightbox(ui, canvas, "Băng Thần Đồng", &tex);
         });
+        output2.textures_delta.clear();
         assert!(!output2.shapes.is_empty());
+    }
+
+    #[test]
+    fn zoom_slider_handles_degenerate_bounds() {
+        assert_eq!(zoom_to_slider_ratio(2.0, 2.0, 2.0), 0.0);
+        assert_eq!(slider_ratio_to_zoom(0.5, 3.0, 3.0), 3.0);
+    }
+
+    #[test]
+    fn draw_map_overlays_renders_underground_depth_controls_and_lightbox_close() {
+        let ctx = egui::Context::default();
+        let mut harness = TestOverlayHarness::new(false, false);
+        harness.altitude_menu_open = true;
+        let mut output = ctx.run_ui(input_at(Pos2::new(50.0, 50.0), None), |ui| {
+            let mut st = harness.state();
+            st.show_underground = true;
+            st.underground_depth = 2;
+            st.is_live = true;
+            let out = draw_map_overlays(ui, &mut st);
+            assert!(out.actions.is_empty());
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+
+        let tex = ctx.load_texture(
+            "lb_tex",
+            egui::ColorImage::filled([64, 64], Color32::DARK_GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0));
+        let mut lb_actions = Vec::new();
+        for (idx, btn) in [None, None, Some(true), Some(false)].into_iter().enumerate() {
+            let mut raw = input_at(Pos2::new(5.0, 5.0), btn);
+            raw.time = Some((idx + 1) as f64 * 0.05);
+            let mut out = ctx.run_ui(raw, |ui| {
+                if let (Some(act), _) = draw_point_image_lightbox(ui, canvas, "Ảnh điểm", &tex) {
+                    lb_actions.push(act);
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(lb_actions.contains(&LightboxAction::Close));
+    }
+
+    #[test]
+    fn marker_detail_popup_renders_loading_and_error_states() {
+        let ctx = egui::Context::default();
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0));
+        let state = MarkerDetailState {
+            canvas_rect: canvas,
+            anchor_pos: Pos2::new(300.0, 260.0),
+            marker_id: 42,
+            label_id: 3,
+            name: "Điểm dịch chuyển",
+            region_name: "Mondstadt",
+            x: 100.0,
+            y: 200.0,
+            underground: true,
+            floor_id: Some("B2"),
+            elevation: Some(66),
+            icon: None,
+            is_pinned: true,
+            info_loading: true,
+            info_error: Some("Timeout"),
+            info: None,
+            image_loading: true,
+            image_error: Some("404"),
+            image_texture: None,
+        };
+        let mut output = ctx.run_ui(input_at(Pos2::new(10.0, 10.0), None), |ui| {
+            let _ = draw_marker_detail_popup(ui, &state);
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
     }
 }
